@@ -35,8 +35,9 @@
       # cleanup = "zap";
     };
 
+    # brew services ships with Homebrew. The homebrew/services tap is empty
+    # and tapping it fails.
     taps = [
-      "homebrew/services"
       "buo/cask-upgrade"
     ];
 
