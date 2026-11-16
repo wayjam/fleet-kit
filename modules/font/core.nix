@@ -14,7 +14,7 @@
       nerd-fonts.caskaydia-cove
       nerd-fonts.lilex
       nerd-fonts._0xproto
-      nerd-fonts.recursive-mono
+      nerd-fonts.jetbrains-mono
       nerd-fonts.symbols-only # anything need nerd icon(editor, system bar, etc...)
     ];
   };
