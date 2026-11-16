@@ -38,11 +38,6 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
 
-    rime-config = {
-      url = "github:Mintimate/oh-my-rime/main";
-      flake = false;
-    };
-
     impermanence.url = "github:nix-community/impermanence";
 
     disko = {

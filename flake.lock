@@ -145,23 +145,6 @@
         "type": "github"
       }
     },
-    "rime-config": {
-      "flake": false,
-      "locked": {
-        "lastModified": 1743843992,
-        "narHash": "sha256-Z5BggWDhr7dxb/sitIklvzAEYomScOgj95mgWn8y5ao=",
-        "owner": "Mintimate",
-        "repo": "oh-my-rime",
-        "rev": "d71c002984a3d31d30f96f2910a2521656c4e023",
-        "type": "github"
-      },
-      "original": {
-        "owner": "Mintimate",
-        "ref": "main",
-        "repo": "oh-my-rime",
-        "type": "github"
-      }
-    },
     "root": {
       "inputs": {
         "darwin": "darwin",
@@ -172,7 +155,6 @@
         "home-manager": "home-manager",
         "impermanence": "impermanence",
         "nixpkgs": "nixpkgs",
-        "rime-config": "rime-config",
         "sops-nix": "sops-nix"
       }
     },
