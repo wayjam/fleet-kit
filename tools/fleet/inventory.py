@@ -414,17 +414,10 @@ def cmd_inventory_init(args, config):
             subprocess.run(["git", "init"], cwd=dest, check=True)
             print("fleet inventory init: git init", flush=True)
 
-    # Agent skills: symlink to kit (sibling layout ../fleet-kit/skills)
+    # Local agent links. The target is the skills directory shipped with this
+    # fleet command, not a sibling checkout.
     try:
-        kit_skills = dest.parent / "fleet-kit" / "skills"
-        if kit_skills.is_dir():
-            link_inventory_skills(dest, kit_skills=kit_skills)
-        else:
-            print(
-                "fleet inventory init: skip skills-link (no sibling fleet-kit/skills); "
-                "run: just skills-link later",
-                flush=True,
-            )
+        link_inventory_skills(dest)
     except Exception as exc:
         print(f"fleet inventory init: skills-link failed: {exc}", flush=True)
 
@@ -729,44 +722,46 @@ def kit_skills_root() -> Path:
     )
 
 
+def _replace_dir_symlink(link: Path, target: str) -> None:
+    link.parent.mkdir(parents=True, exist_ok=True)
+    if link.is_symlink():
+        link.unlink()
+    elif link.exists():
+        print(f"warning: {link} exists and is not a symlink; skip", flush=True)
+        return
+    link.symlink_to(target, target_is_directory=True)
+    print(f"fleet skills-link: {link} -> {target}", flush=True)
+
+
+def _remove_obsolete_symlink(link: Path) -> None:
+    if link.is_symlink():
+        link.unlink()
+        print(f"fleet skills-link: removed obsolete {link}", flush=True)
+
+
 def link_inventory_skills(dest: Path | None = None, *, kit_skills: Path | None = None) -> None:
-    """Create skills/* symlinks to kit and .claude/skills -> ../skills."""
+    """Link .agents/skills at the skills shipped with this fleet command.
+
+    .claude/skills and .cursor/skills point at that directory. Callers gitignore
+    the links; the Nix store path is different on each machine and each kit pin.
+    """
     root = dest or repo_root()
     kit_skills = kit_skills or kit_skills_root()
-    skills_dir = root / "skills"
-    skills_dir.mkdir(parents=True, exist_ok=True)
+    agents = root / ".agents" / "skills"
     for name in ("add-host", "debug-deploy"):
         src = kit_skills / name
         if not src.is_dir():
             print(f"warning: missing kit skill {src}", flush=True)
             continue
-        link = skills_dir / name
-        # relative target from skills/name -> kit skill
         try:
-            rel = os.path.relpath(src, start=skills_dir)
+            rel = os.path.relpath(src, start=agents)
         except ValueError:
             rel = str(src)
-        if link.is_symlink() or link.exists():
-            if link.is_symlink() or link.is_dir():
-                if link.is_symlink():
-                    link.unlink()
-                else:
-                    # do not delete real dirs with content
-                    print(f"warning: {link} exists and is not a symlink; skip", flush=True)
-                    continue
-        link.symlink_to(rel, target_is_directory=True)
-        print(f"fleet skills-link: {link} -> {rel}", flush=True)
+        _replace_dir_symlink(agents / name, rel)
+        _remove_obsolete_symlink(root / "skills" / name)
 
-    claude = root / ".claude"
-    claude.mkdir(parents=True, exist_ok=True)
-    claude_skills = claude / "skills"
-    if claude_skills.is_symlink():
-        claude_skills.unlink()
-    elif claude_skills.exists():
-        print(f"warning: {claude_skills} exists and is not a symlink; skip", flush=True)
-        return
-    claude_skills.symlink_to("../skills", target_is_directory=True)
-    print(f"fleet skills-link: {claude_skills} -> ../skills", flush=True)
+    for client in (".claude", ".cursor"):
+        _replace_dir_symlink(root / client / "skills", "../.agents/skills")
 
 
 def cmd_inventory_skills_link(args, config):

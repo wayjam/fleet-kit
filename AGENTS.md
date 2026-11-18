@@ -71,17 +71,16 @@ just deploy <host> --builder default
 
 ## Skills layout for agents
 
-Canonical playbooks: `skills/<name>/SKILL.md`.
+Canonical playbooks: `skills/<name>/SKILL.md` in this repo.
 
-Private inventories should symlink:
+Inventories do not commit copies or symlinks. `just skills-link` (or `fleet inventory skills-link`) writes gitignored links at the skills shipped with the `fleet` command just run. That path is a Nix store directory, so it stays valid on a machine that does not have a sibling `fleet-kit` checkout.
 
 ```text
-skills/add-host      -> ../fleet-kit/skills/add-host
-skills/debug-deploy  -> ../fleet-kit/skills/debug-deploy
-.claude/skills       -> ../skills
+.agents/skills/add-host      -> <this fleet>/skills/add-host
+.agents/skills/debug-deploy  -> <this fleet>/skills/debug-deploy
+.claude/skills               -> ../.agents/skills
+.cursor/skills               -> ../.agents/skills
 ```
-
-Recreate with `just skills-link` (inventory) or `fleet inventory skills-link`.
 
 ## Verify before finishing
 

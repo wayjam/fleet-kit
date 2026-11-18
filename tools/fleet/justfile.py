@@ -166,14 +166,15 @@ sops-rotate-hint:
 
 # Refresh inventory tooling from fleet-kit:
 #   1) regenerate this Justfile (not Justfile.local)
-#   2) relink skills/* and .claude/skills
+#   2) refresh local, gitignored agent skill links
 #   3) update flake input fleetkit (path/github pin)
 up:
   nix run --refresh .#fleet -- justfile render --output Justfile
   nix run --refresh .#fleet -- inventory skills-link
   nix flake update fleetkit
 
-# Symlink skills/* -> kit skills and .claude/skills -> ../skills (also part of `up`)
+# .agents/skills/<name> -> skills shipped with this fleet command.
+# .claude/skills and .cursor/skills -> ../.agents/skills. Not committed.
 skills-link:
   nix run .#fleet -- inventory skills-link
 

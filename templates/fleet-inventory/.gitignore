@@ -9,3 +9,10 @@ local/
 *.agekey
 *.key
 *.pem
+
+# `just skills-link` points these at the Nix store copy of fleet-kit skills.
+.agents/skills/
+.claude/skills
+.cursor/skills
+skills/add-host
+skills/debug-deploy
