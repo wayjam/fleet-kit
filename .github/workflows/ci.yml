@@ -43,5 +43,8 @@ jobs:
           python3 "$GITHUB_WORKSPACE/tools/fleet" inventory doctor || true
           export FLEET_KIT_SKILLS_DIR="$GITHUB_WORKSPACE/skills"
           python3 "$GITHUB_WORKSPACE/tools/fleet" inventory skills-link
-          test "$(readlink .claude/skills)" = "../skills"
-          test -f .claude/skills/add-host/SKILL.md
+          for client in .claude .cursor; do
+            test "$(readlink "$client/skills")" = "../.agents/skills"
+            test -f "$client/skills/add-host/SKILL.md"
+            test -f "$client/skills/debug-deploy/SKILL.md"
+          done

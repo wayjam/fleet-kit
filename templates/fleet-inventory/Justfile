@@ -155,14 +155,14 @@ sops-rotate-hint:
 
 # Refresh inventory tooling from fleet-kit:
 #   1) regenerate this Justfile (not Justfile.local)
-#   2) relink skills/* and .claude/skills
+#   2) refresh the .agents/skills links and the Claude Code and Cursor aliases
 #   3) update flake input fleetkit (path/github pin)
 up:
   nix run --refresh .#fleet -- justfile render --output Justfile
   nix run --refresh .#fleet -- inventory skills-link
   nix flake update fleetkit
 
-# Symlink skills/* -> kit skills and .claude/skills -> ./skills (also part of `up`)
+# Link the kit skills under .agents/skills and point .claude/skills and .cursor/skills there (also part of `up`)
 skills-link:
   nix run .#fleet -- inventory skills-link
 
