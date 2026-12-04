@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import sys
 from pathlib import Path
+from textwrap import indent
 
 from common import die, repo_root
 
@@ -165,22 +166,23 @@ def _insert_nixos_host(
     tags: list[str],
     image: bool,
     path_expr: str,
+    system: str | None = None,
 ) -> str:
     """Insert a host entry into nixos = { … } before the closing of that attrset."""
     tags_nix = " ".join(json.dumps(t) for t in tags)
-    image_line = "      image = true;\n" if image else ""
-    block = f"""
-    {host} = {{
-{image_line}      path = {path_expr};
+    image_line = "  image = true;\n" if image else ""
+    system_line = f"  system = {json.dumps(system)};\n" if system else ""
+    block = f"""{host} = {{
+{image_line}{system_line}  path = {path_expr};
 
-      deployment = {{
-        targetHost = {json.dumps(target_host)};
-        targetPort = {target_port};
-        targetUser = {json.dumps(target_user)};
-        buildOnTarget = true;
-        tags = [{tags_nix}];
-      }};
-    }};
+  deployment = {{
+    targetHost = {json.dumps(target_host)};
+    targetPort = {target_port};
+    targetUser = {json.dumps(target_user)};
+    buildOnTarget = true;
+    tags = [{tags_nix}];
+  }};
+}};
 """
     # Find `nixos = {` then insert before the matching closing `};` at depth 0 of that set.
     m = re.search(r"\bnixos\s*=\s*\{", index_text)
@@ -196,8 +198,20 @@ def _insert_nixos_host(
         elif c == "}":
             depth -= 1
             if depth == 0:
-                # insert before this closing brace
-                return index_text[:i] + block + index_text[i:]
+                line_start = index_text.rfind("\n", 0, i) + 1
+                closing_indent = index_text[line_start:i]
+                if closing_indent.strip():
+                    opening_line = index_text.rfind("\n", 0, m.start()) + 1
+                    closing_indent = re.match(r"[ \t]*", index_text[opening_line:]).group()
+                    before = index_text[:i].rstrip(" \t") + "\n"
+                    after = closing_indent + index_text[i:]
+                    content_end = i
+                else:
+                    before = index_text[:line_start]
+                    after = index_text[line_start:]
+                    content_end = line_start
+                separator = "\n" if index_text[start:content_end].strip() else ""
+                return before + separator + indent(block, closing_indent + "  ") + after
         i += 1
     die("hosts/default.nix: unbalanced braces in nixos attrset")
 
@@ -208,7 +222,53 @@ def _host_default_nix(
     kind: str,
     target_port: int,
 ) -> str:
-    """Minimal host module based on proxy-example shape."""
+    """Generate a minimal host module for the requested kind."""
+    if kind == "server":
+        return f"""{{
+  inputs,
+  lib,
+  pkgs,
+  ...
+}}: let
+  myvars = import ../../vars {{inherit (pkgs) lib;}};
+  hasHardwareConfig = builtins.pathExists ./hardware-configuration.nix;
+in {{
+  imports = [
+    inputs.fleetkit.nixosModules.profiles-server
+    inputs.fleetkit.nixosModules.monitoring-komari-agent
+  ] ++ lib.optional hasHardwareConfig ./hardware-configuration.nix;
+
+  system.stateVersion = "25.11";
+  networking.hostName = {json.dumps(host)};
+
+  assertions = [
+    {{
+      assertion = hasHardwareConfig;
+      message = "Add hosts/{host}/hardware-configuration.nix with this server's hardware layout before building.";
+    }}
+  ];
+
+  users.mutableUsers = false;
+  users.users = {{
+    root.hashedPassword = myvars.hashedPassword;
+    admin = {{
+      isNormalUser = true;
+      extraGroups = ["wheel"];
+      shell = pkgs.zsh;
+    }};
+  }};
+  programs.zsh.enable = true;
+
+  my.server.ssh = {{
+    port = {target_port};
+    authorizedKeys = myvars.sshAuthorizedKeys;
+    authorizedKeyUsers = ["root" "admin"];
+  }};
+
+  # To enable Komari, set my.monitoring.komariAgent.enable and configure its
+  # endpoint (or endpointFile) and tokenFile.
+}}
+"""
     if kind == "image":
         return f"""{{
   inputs,
@@ -463,7 +523,8 @@ def cmd_inventory_add_host(args, config):
     if not index.is_file():
         die(f"missing {index}; run from a private inventory repo")
 
-    if host in _parse_nixos_host_names(index.read_text()):
+    index_text = index.read_text()
+    if host in _parse_nixos_host_names(index_text):
         die(f"host already registered in hosts/default.nix: {host}")
 
     host_dir = root / "hosts" / host
@@ -472,16 +533,30 @@ def cmd_inventory_add_host(args, config):
         die(f"host path already exists: {host_dir if host_dir.exists() else host_file}")
 
     kind = args.kind
-    target_host = args.target_host or "203.0.113.10"
+    if kind == "server" and args.image:
+        die("--image requires an image layout; use --kind image or --kind proxy")
+    default_target_host = host if kind == "server" else "203.0.113.10"
+    target_host = args.target_host or default_target_host
     target_port = int(args.target_port)
     target_user = args.target_user
-    tags = list(args.tag) if args.tag else [kind, "kvm"]
+    default_tags = [kind] if kind == "server" else [kind, "kvm"]
+    tags = list(args.tag) if args.tag else default_tags
     image = kind == "image" or args.image
 
-    # Prefer copy-from-template when --from-template; else generate minimal module.
+    new_text = _insert_nixos_host(
+        index_text,
+        host,
+        target_host=target_host,
+        target_port=target_port,
+        target_user=target_user,
+        tags=tags,
+        image=image,
+        path_expr=f"./{host}",
+        system=args.system,
+    )
+    src = _template_host_dir(kind) if args.from_template and kind != "server" else None
     host_dir.mkdir(parents=True, exist_ok=False)
-    if args.from_template:
-        src = _template_host_dir(kind)
+    if src is not None:
         for entry in src.iterdir():
             dest = host_dir / entry.name
             if entry.is_dir():
@@ -513,36 +588,19 @@ def cmd_inventory_add_host(args, config):
         )
         print(f"fleet inventory add-host: wrote hosts/{host}/default.nix", flush=True)
 
-    # secrets placeholder
-    secrets_dir = root / "secrets"
-    secrets_dir.mkdir(exist_ok=True)
-    secret_path = secrets_dir / f"{host}.yaml"
-    if not secret_path.exists() and kind == "proxy":
-        secret_path.write_text(
-            f"# Create with: sops secrets/{host}.yaml\n"
-            f"# or: nix run .#fleet -- age create {host}\n"
-        )
-        print(f"fleet inventory add-host: placeholder {secret_path.relative_to(root)}", flush=True)
-
-    # register in hosts/default.nix
-    index_text = index.read_text()
-    new_text = _insert_nixos_host(
-        index_text,
-        host,
-        target_host=target_host,
-        target_port=target_port,
-        target_user=target_user,
-        tags=tags,
-        image=image,
-        path_expr=f"./{host}",
-    )
     index.write_text(new_text)
     print(f"fleet inventory add-host: registered {host} in hosts/default.nix", flush=True)
+    hardware_step = (
+        f"  # supply hosts/{host}/hardware-configuration.nix and configure its boot loader before building\n"
+        if kind == "server" else ""
+    )
     print(
         "\nNext:\n"
         f"  # edit hosts/{host}/default.nix\n"
-        f"  sops secrets/{host}.yaml   # if using sops\n"
-        f"  git add hosts/{host} hosts/default.nix secrets/{host}.yaml\n"
+        f"{hardware_step}"
+        f"  git add hosts/{host} hosts/default.nix\n"
+        f"  # If using secrets, run: nix run .#fleet -- age create {host}.<key>\n"
+        f"  # Then stage secrets/{host}.yaml\n"
         "  just eval\n",
         flush=True,
     )

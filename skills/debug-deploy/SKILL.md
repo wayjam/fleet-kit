@@ -63,16 +63,15 @@ fleet sync: fleetkit_mode=path|remote sync_method=rsync|tar repos=[...]
 | `path` | sync inventory **and** kit; lock overrides `fleetkit` to remote path |
 | `remote` | sync inventory only; builder fetches kit from lock |
 
-If you still see **only** old `tar` with **no** `fleet sync:` line → running **stale fleet**; update lock (step 0).
+If the log omits `fleet sync:` and shows only the old `tar` output, refresh the fleetkit lock using step 0.
 
 ### 3. Builder health
 
 ```shell
-just doctor builder
-# or just builder-ping default
+just doctor builder --builder default
 ```
 
-SSH, remote nix, rsync presence, disk.
+Check SSH, remote Nix, rsync and disk space. Inspect `uname -m` and `nix eval --impure --expr builtins.currentSystem` on the chosen builder. Use `aarch64-linux` for an ARM infect bootstrap build and `x86_64-linux` for x86. See [architecture troubleshooting](../../docs/host-troubleshooting.md#host-and-builder-architectures-differ).
 
 ### 4. Classic error signatures
 
@@ -82,6 +81,10 @@ SSH, remote nix, rsync presence, disk.
 | `path '//Users/.../fleet-config' does not exist` | Builder evaluating host path to laptop absolute path | Ensure synced inventory uses `fleetkit` + override/path on builder |
 | Stage sync SSH 255 | Network/SSH | Retry; check `fleet.toml` builder host/port/key |
 | Module option missing after kit change | Stale lock | `nix flake update fleetkit` |
+
+### Install lost SSH after a boot or reboot
+
+Confirm the stage's SSH endpoint and test command execution. A provider's root key may authenticate and still run a forced command. For fresh install, a provider login with noninteractive root `sudo` can serve for preparation and kexec. Follow the serial output to distinguish UEFI, initrd, and installed SSH failures before retrying a destructive stage. See [serial diagnosis and OCI recovery](../../docs/host-troubleshooting.md#diagnose-a-boot-failure-from-serial).
 
 ### D-Bus reload failure or NixOS 26.05 implementation change
 
@@ -96,22 +99,22 @@ does not reboot the host:
 ```shell
 just deploy <host> --builder default --activation boot
 # Reboot manually via the known-good console/access path.
-just verify <host>
+just verify <host> --builder default --strict-generation
 ```
 
-Add `--unit <unit>` to `verify` for each service that host must run, for example
-`--unit komari-agent.service --unit xray.service` on proxy hosts. After any
-non-zero `apply`, do not blindly retry. Review the automatic read-only probe:
+Add `--unit <unit>` for each service the host must run, for example
+`--unit komari-agent.service --unit xray.service` on a proxy. The verify command
+evaluates the Colmena node from the builder's existing inventory and probes the
+host over the same SSH path as deploy. Confirm the builder snapshot still
+matches the deployment you want to verify.
 
-- Target generation active + D-Bus process differs from target: schedule a
-  controlled reboot, then run `just verify`.
-- Target generation not active: do not assume reboot will fix it; inspect the
-  activation failure first.
-- SSH/probe unavailable: state is unknown; do not reboot or retry based on
-  guesswork.
+Use the automatic probe to decide what to do after an `apply` failure.
 
-When `dbus-preflight` reports an implementation mismatch, abort the current
-attempt; do not bypass the guard with an interactive continue. Rerun with the
+- Target generation active and D-Bus process differs from the target. Schedule a controlled reboot, then run verification.
+- Target generation absent. Inspect the activation failure before planning a reboot.
+- SSH or probe unavailable. Treat runtime state as unknown and recover observability first.
+
+When `dbus-preflight` reports a mismatch, abort the attempt and rerun with the
 explicit `--activation boot` workflow above.
 
 Details: [docs/host-troubleshooting.md](../../docs/host-troubleshooting.md)
@@ -128,9 +131,4 @@ Runs `colmena apply dry-activate` (no switch). Needs eval/SSH depending on host 
 
 - [ ] `just sync --dry-run` shows expected mode + repos
 - [ ] `just doctor` has no FAIL
-- [ ] Deploy stage gets past the previously failing stage
-
-## Not this skill
-
-- Authoring a new host from scratch → `add-host`
-- Pure NixOS module design without deploy → edit `fleet-kit` modules + docs
+- [ ] The deployment completed, and `just verify <host> --builder <name> --strict-generation` confirms the running generation and required services.

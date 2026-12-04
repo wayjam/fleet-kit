@@ -16,6 +16,9 @@ jobs:
       - name: Python syntax
         run: python3 -m py_compile tools/fleet/*.py
 
+      - name: Fleet unit tests
+        run: PYTHONPATH=tools/fleet python3 -m unittest discover -s tests
+
       - name: Fleet CLI help
         run: |
           nix run .#fleet -- --help

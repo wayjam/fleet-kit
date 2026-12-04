@@ -7,9 +7,11 @@ Remote-builder deploy is split into stages for resume / retry / interactivity:
   sync → lock → apply
 """
 
+import json
 import shlex
 import subprocess
 import sys
+from types import SimpleNamespace
 
 from builder import (
     apply_builder_overrides,
@@ -20,7 +22,7 @@ from builder import (
     ssh_args,
     sync_to_builder,
 )
-from common import run
+from common import capture, run
 from console import status as format_status
 from nix import colmena_cmd, eval_host_raw, host_deployment, nixos_host_names
 from orchestrator import RunContext, Stage, StageRunner, make_context
@@ -39,6 +41,34 @@ def _stage_sync(ctx: RunContext) -> None:
 def _stage_lock(ctx: RunContext) -> None:
     builder = ctx.data["builder"]
     lock_fleetkit_on_builder(ctx.config, builder)
+
+
+def _remote_colmena_script(config, builder, args):
+    inventory_name = config.get("repos", {}).get("inventory_name", "fleet-inventory")
+    inventory = shlex.quote(f"{builder['remote_root']}/{inventory_name}")
+    command = shlex.join([*colmena_cmd()[1:], *args])
+    return f'cd {inventory}; remote_nix={remote_nix_expr(builder)}; "$remote_nix" {command}'
+
+
+def _colmena_node(ctx, host):
+    name = json.dumps(host, ensure_ascii=False).replace("${", r"\${")
+    expression = (
+        f"{{ nodes, ... }}: let c = nodes.{name}.config; in {{ "
+        "generation = toString c.system.build.toplevel; "
+        "dbus = c.services.dbus.implementation; "
+        "deployment = { inherit (c.deployment) targetHost targetUser targetPort; }; }"
+    )
+    args = ["eval", "-E", expression]
+    builder = ctx.data.get("builder")
+    if builder:
+        script = _remote_colmena_script(ctx.config, builder, args)
+        output = capture([*ssh_args(builder), "set -eu; " + script])
+    else:
+        output = capture([*colmena_cmd(), *args])
+    node = json.loads(output)
+    if not node["generation"] or node["dbus"] not in {"dbus", "broker"}:
+        raise RuntimeError("cannot determine the expected system generation or D-Bus implementation")
+    return node
 
 
 def _stage_target_ssh_preflight(ctx: RunContext) -> None:
@@ -76,14 +106,17 @@ def _stage_target_ssh_preflight(ctx: RunContext) -> None:
 
 
 def _target_probe_command(target_user, target_host, target_port, script):
+    target = target_host if target_user is None else f"{target_user}@{target_host}"
+    port_args = [] if target_port is None else ["-p", str(target_port)]
     return [
         "ssh",
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
         "-o", "ConnectTimeout=10",
         "-o", "ConnectionAttempts=1",
-        "-p", str(target_port),
-        f"{target_user}@{target_host}",
+        *port_args,
+        "--",
+        target,
         script,
     ]
 
@@ -105,11 +138,13 @@ def _dbus_probe_script():
 
 
 def _target_output(ctx, deployment, script):
-    target_host = str(deployment.get("targetHost", ""))
-    target_user = str(deployment.get("targetUser", "root"))
+    target_host = deployment.get("targetHost")
+    if not target_host:
+        raise RuntimeError("the Colmena node has no deployment.targetHost for SSH probes")
+    target_user = deployment.get("targetUser", "root")
     if "@" in target_host:
         target_user, target_host = target_host.rsplit("@", 1)
-    target_port = int(deployment.get("targetPort", 22))
+    target_port = deployment.get("targetPort")
     command = _target_probe_command(target_user, target_host, target_port, script)
     if ctx.data.get("builder"):
         result = subprocess.run(
@@ -217,7 +252,13 @@ def _post_apply_diagnostic(ctx, cause):
             ctx.data["deploy_target"] = original_target
         return f"deploy-all apply failed ({cause}); per-host read-only probes:\n" + "\n\n".join(reports)
     try:
-        deployment = host_deployment(host)
+        node = _colmena_node(ctx, host)
+    except Exception as exc:
+        return (
+            f"apply failed ({cause}); could not evaluate the Colmena target configuration ({exc}). "
+            "Do not retry or reboot until target access/state is confirmed."
+        )
+    try:
         script = (
             "set +e; "
             "printf 'generation='; readlink -f /run/current-system 2>/dev/null || echo unknown; "
@@ -227,7 +268,7 @@ def _post_apply_diagnostic(ctx, cause):
             "printf 'failed_units='; systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' | paste -sd, -; "
             "if busctl --system list >/dev/null 2>&1; then echo bus=ok; else echo bus=fail; fi"
         )
-        output = _target_output(ctx, deployment, script).strip()
+        output = _target_output(ctx, node["deployment"], script).strip()
     except Exception as exc:
         return (
             f"apply failed ({cause}); post-apply target state is UNKNOWN ({exc}). "
@@ -235,11 +276,8 @@ def _post_apply_diagnostic(ctx, cause):
         )
 
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    try:
-        target_impl = eval_host_raw(host, "services.dbus.implementation", "unknown")
-        target_generation = eval_host_raw(host, "system.build.toplevel", "")
-    except Exception as exc:
-        return f"apply failed ({cause}); could not evaluate target configuration ({exc}); probe:\n{output}"
+    target_generation = node["generation"]
+    target_impl = node["dbus"]
     generation = values.get("generation", "unknown")
     system_profile = values.get("system_profile", "unknown")
     running_impl = values.get("running_dbus", "unknown")
@@ -277,18 +315,10 @@ def _stage_apply_remote(ctx: RunContext) -> None:
         else:
             _stage_dbus_preflight_all(ctx)
     builder = ctx.data["builder"]
-    repos = ctx.config.get("repos", {})
-    inventory_name = repos.get("inventory_name", "fleet-inventory")
-    remote_root = builder["remote_root"]
-    remote_nix = remote_nix_expr(builder)
-    on_flag = f" --on {shlex.quote(ctx.data['deploy_target'])}" if ctx.data.get("deploy_target") else ""
+    on_args = ["--on", ctx.data["deploy_target"]] if ctx.data.get("deploy_target") else []
     activation = getattr(ctx.args, "activation", "switch")
     goal = "boot" if activation == "boot" else "switch"
-    script = (
-        f"cd {shlex.quote(remote_root + '/' + inventory_name)}; "
-        f"remote_nix={remote_nix}; "
-        f"$remote_nix run .#colmena -- --impure --config flake.nix apply {goal}{on_flag}"
-    )
+    script = _remote_colmena_script(ctx.config, builder, ["apply", goal, *on_args])
     try:
         remote_shell(builder, script)
     except subprocess.CalledProcessError as exc:
@@ -387,15 +417,20 @@ def cmd_deploy_all(args, config):
             raise RuntimeError(_post_apply_diagnostic(ctx, f"exit {exc.returncode}")) from exc
 
 
-def cmd_verify(args, _config):
+def cmd_verify(args, config):
     """Read-only post-deployment verification for one NixOS host."""
     host = args.host
-    deployment = host_deployment(host)
-    expected_generation = eval_host_raw(host, "system.build.toplevel", "")
-    expected_dbus = eval_host_raw(host, "services.dbus.implementation", "unknown")
-    if not expected_generation or expected_dbus not in {"dbus", "broker"}:
-        print("fleet verify: cannot evaluate expected system generation or D-Bus implementation", file=sys.stderr)
-        raise SystemExit(2)
+    builder_name = getattr(args, "builder", None)
+    builder = apply_builder_overrides(builder_config(config, builder_name), args) if builder_name else None
+    ctx = SimpleNamespace(config=config, data={"builder": builder})
+    scope = f"Colmena configuration on builder '{builder['name']}'" if builder else "local Colmena configuration"
+    try:
+        node = _colmena_node(ctx, host)
+    except Exception as exc:
+        print(f"fleet verify: cannot evaluate {scope} for {host} ({exc})", file=sys.stderr)
+        raise SystemExit(2) from exc
+    expected_generation = node["generation"]
+    expected_dbus = node["dbus"]
 
     unit_probes = " ".join(shlex.quote(unit) for unit in args.unit)
     unit_script = (
@@ -417,7 +452,7 @@ def cmd_verify(args, _config):
     )
 
     try:
-        output = _target_output(type("Context", (), {"data": {}})(), deployment, script).strip()
+        output = _target_output(ctx, node["deployment"], script).strip()
     except Exception as exc:
         print(f"fleet verify: target state is UNKNOWN ({exc})", file=sys.stderr)
         raise SystemExit(2) from exc
@@ -444,19 +479,25 @@ def cmd_verify(args, _config):
         if values.get(f"unit:{unit}") != "active":
             failures.append(f"required unit is not active: {unit}")
 
-    config_drift = generation != expected_generation or values.get("running_dbus") != expected_dbus
-    if getattr(args, "strict_generation", False) and generation != expected_generation:
-        failures.append("running generation does not match the currently evaluated local configuration")
-    status = "FAILED" if failures else ("OK (runtime healthy; local config differs)" if config_drift else "OK")
+    generation_drift = generation != expected_generation
+    config_drift = generation_drift or values.get("running_dbus") != expected_dbus
+    if getattr(args, "strict_generation", False) and generation_drift:
+        failures.append(f"running generation does not match the {scope}")
+    status = "FAILED" if failures else ("OK (runtime healthy; Colmena config differs)" if config_drift else "OK")
     level = "error" if failures else ("warning" if config_drift else "success")
     print(format_status(f"fleet verify: {status}", f"for {host}", level=level, stream=sys.stdout))
     print(output)
     if config_drift:
+        hint = (
+            "Check whether the synced inventory on this builder changed after deployment."
+            if builder
+            else "Check that the local inventory matches the deployment. "
+                 "If the deployment ran on a builder, verify again with --builder NAME."
+        )
         print(
-            f"fleet verify: local target is {expected_generation} with D-Bus={expected_dbus}; "
+            f"fleet verify: the {scope} expects {expected_generation} with D-Bus={expected_dbus}; "
             f"host is running {generation} with D-Bus={values.get('running_dbus', 'unknown')}. "
-            "This may mean the local flake changed after deployment. Use --strict-generation "
-            "to require exact equality.",
+            f"{hint}",
             file=sys.stderr,
         )
     if failures:

@@ -6,7 +6,7 @@
 }: let
   cfg = config.my.proxy.xray;
 
-  inboundType = lib.types.submodule ({name, ...}: {
+  inboundType = lib.types.submodule ({config, name, ...}: {
     options = {
       type = lib.mkOption {
         type = lib.types.enum ["vless" "shadowsocks"];
@@ -28,6 +28,13 @@
       listenPort = lib.mkOption {
         type = lib.types.port;
         description = "Port Xray listens on.";
+      };
+
+      clientPort = lib.mkOption {
+        type = lib.types.port;
+        default = config.listenPort;
+        defaultText = lib.literalExpression "config.listenPort";
+        description = "Public port used in client profiles when a frontend proxies this inbound.";
       };
 
       openFirewall = lib.mkOption {

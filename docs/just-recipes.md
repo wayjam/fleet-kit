@@ -16,6 +16,25 @@ just secret password --length 16 --mode ss2022
 just download-image aws-jp1 --output main.raw
 ```
 
+## Inventory
+
+### `just inventory-add-host <host> [fleet flags]`
+
+Scaffold and register a host in the private inventory. Valid kinds are `server`,
+`proxy` (default) and `image`. `--system` accepts `aarch64-linux` or
+`x86_64-linux` and defaults to the inventory's system when omitted.
+
+```shell
+just inventory-add-host example-arm --kind server --system aarch64-linux \
+  --target-host 203.0.113.20 --target-port 2234
+just inventory-list
+just inventory-doctor
+```
+
+Complete the hardware configuration and create any declared secrets with
+`just age create <host>.<key>` before evaluation. Installation and runtime
+verification use their own commands. See [New Host Setup](./setup-host.md).
+
 ## Validation And Build
 
 ### `just fmt`
@@ -64,15 +83,13 @@ just deploy aws-jp1
 just deploy @proxy
 ```
 
-### `just deploy-remote <target> [builder]`
-
-Sync the local public and private worktrees to a remote builder, then deploy
-from that builder with Colmena. Builder SSH uses an explicit connection timeout
-and retries transient rsync/tar transport failures automatically before the
+Pass `--builder <name>` to sync the required worktrees to the named builder
+and deploy with Colmena from there. Builder SSH uses an explicit connection
+timeout and retries transient rsync or tar transport failures before the
 stage runner asks for a manual resume.
 
 ```shell
-just deploy-remote aws-jp1 builder
+just deploy example-arm --builder arm-builder
 ```
 
 ### `just deploy-all`
@@ -83,31 +100,53 @@ Deploy all Colmena hosts.
 just deploy-all
 ```
 
-### `just install <host> [fleet flags]`
+### `just verify <host> [--builder <name>] [--strict-generation] [--unit <unit> ...]`
 
-Install a fresh NixOS host with `nixos-anywhere`. The command runs six stages:
-read-only `preflight`, non-destructive `prepare-target`, then separately tracked
-`kexec`, `disko`, `install`, and post-reboot `verify`. `disko` is the stage that
-erases the configured target disk. Each nixos-anywhere phase is logged locally,
-and a failed destructive stage is not retried or continued by default.
-Use `--dry-run` to print all phase commands without connecting to the target.
-
-For a Debian ARM host currently using SSH port 2234:
+Check the running generation and boot profile, D-Bus and systemd service
+health over SSH. With `--builder`, Fleet evaluates the selected node's Colmena
+output from the builder's already-synced inventory and probes through that
+builder. Omit `--builder` to evaluate the local Colmena output and probe from
+the controller. Verification reads the selected snapshot without running
+sync, lock or apply.
 
 ```shell
-just install orcl-nl-arm \
-  --ssh-target root@141.144.197.33:2234 \
+just verify example-arm --builder arm-builder --strict-generation \
+  --unit komari-agent.service
+```
+
+By default, a healthy runtime with generation drift produces a warning.
+`--strict-generation` requires the running generation to match the selected
+Colmena node's system closure. A strict mismatch or a failed runtime check
+exits with status 1. Evaluation or SSH failures exit with status 2. Verify
+against the same inventory snapshot and SSH context as the deployment.
+
+### `just install <host> [fleet flags]`
+
+Install a fresh NixOS host with `nixos-anywhere` after explicit authorization.
+The six stages are read-only `preflight`, `prepare-target`, `kexec`, `disko`,
+`install`, and post-reboot `verify`. `disko` erases the configured target disk.
+Each phase has a local log. Destructive stages require deliberate retry or
+resume decisions.
+Use `--dry-run` to print all phase commands without connecting to the target.
+
+For a Debian or Ubuntu ARM host with a provider login on port 22, use a
+noninteractive root `sudo` login or unrestricted root SSH for preparation and
+kexec.
+
+```shell
+just install example-arm \
+  --ssh-target ubuntu@203.0.113.20:22 \
   --build-on remote \
   --kexec-syscall \
-  --backup-ref 'oci://<boot-volume-backup-or-full-backup-id>' \
+  --backup-ref 'oci://<boot-volume-backup-id>' \
   --dry-run
 ```
 
 After reviewing the dry-run, run preflight only:
 
 ```shell
-just install orcl-nl-arm \
-  --ssh-target root@141.144.197.33:2234 \
+just install example-arm \
+  --ssh-target ubuntu@203.0.113.20:22 \
   --stop-after preflight
 ```
 
@@ -116,45 +155,35 @@ override it, and `--min-memory-mib 0` disables only this check. This is a
 conservative fleet safeguard, not a guarantee that a lower-memory install will
 succeed.
 
-Preparation installs only `kexec-tools` on Debian/Ubuntu. The final NixOS SSH
-port is taken from the host configuration (`2234` here); kexec and installer SSH
-use port `22` via `--post-kexec-ssh-port 22`. Before a real destructive run,
-pass the provider backup reference with `--backup-ref` and add `--yes` after
-reviewing the dry-run. If no backup exists, `--allow-no-backup` is an explicit
-risk acknowledgement. If `disko` or `install` fails, resume from that stage,
-for example `--resume --from-stage disko` or `--resume --from-stage install`;
-do not restart from `kexec` unless the installer state is known to be gone.
-Destructive retry is disabled by default; `--retry-destructive` first probes
-the stage's SSH endpoint, saves fresh failure state, and requires typing the
-stage name again before repeating the operation.
+Preparation installs `kexec-tools` on Debian or Ubuntu when needed. Installer
+SSH uses root on `--post-kexec-ssh-port` (default `22`). Verification uses root
+on the configured final NixOS port (`2234` here). For the reviewed and
+authorized destructive run, pass the backup reference with `--backup-ref` and
+add `--yes`. Use `--allow-no-backup` to explicitly accept the absence of a
+recovery point. Inspect the target state before resuming. If the installer is
+still running after `disko` or `install` fails, resume from the affected stage
+with `--resume --from-stage disko` or `--resume --from-stage install`.
+`--retry-destructive` probes the stage's endpoint, saves failure state and
+requires typing the stage name before repeating the operation.
 
-### `just infect <host> [ssh-target] [builder]`
+### `just infect <host> [fleet flags]`
 
-Convert a provider Debian or Ubuntu host to NixOS with `nixos-infect`, then
-deploy the full fleet configuration from the remote builder.
-
-```shell
-just infect aws-jp1 root@203.0.113.10 builder
-```
-
-If the provider SSH port is not 22, use the underlying fleet command:
+Convert provider Debian or Ubuntu in place, then deploy the full fleet
+configuration from the remote builder. Review the dry-run before authorizing
+the conversion. Pass the current provider login and its port with
+`--ssh-target`, and choose a builder for the target's system.
 
 ```shell
-nix run .#fleet -- infect aws-jp1 root@203.0.113.10 \
-  --builder builder \
-  --current-port 2222
+just infect example-arm --ssh-target root@203.0.113.20:2222 \
+  --builder arm-builder --dry-run
 ```
 
-Useful recovery flags:
-
-```shell
-nix run .#fleet -- infect aws-jp1 root@203.0.113.10 --builder builder --dry-run
-nix run .#fleet -- infect aws-jp1 root@203.0.113.10 --builder builder --stage run-infect
-nix run .#fleet -- infect aws-jp1 root@203.0.113.10 --builder builder --stage deploy-remote
-nix run .#fleet -- infect aws-jp1 root@203.0.113.10 --builder builder --stop-after upload-config
-```
-
-Stages are documented in [infect-host-flow.md](./infect-host-flow.md).
+To use the inventory address and user, omit `--ssh-target`. In that form,
+`--current-port` overrides the default provider SSH port of `22`. Resume from
+the stage that matches the observed state. To resume deployment once minimal
+NixOS has booted, use the same target and builder arguments with
+`--stage deploy-remote`. To review the uploaded migration config before
+activating it, use `--stop-after upload-config`. See [NixOS-Infect Host Flow](./infect-host-flow.md).
 
 ## Images
 
@@ -240,16 +269,20 @@ just profile aws-jp1
 
 ### `just age <list|read|edit|create> <target> [key=<key>]`
 
-List, read, edit, or create one top-level key in an encrypted host secret file.
+List, read, edit or create a top-level key in an encrypted host secret file.
+`create` prompts without echoing the value or reads from stdin. If the file
+is absent, it writes the first key to a new encrypted YAML using the
+matching `.sops.yaml` rule. Stage that encrypted YAML for flake evaluation.
 
 ```shell
-just age list aws-jp1
-just age list aws-jp1 key=komari_agent_token
-just age list aws-jp1.komari_agent_token
-just age read aws-jp1.komari_agent_token
-just age edit aws-jp1.komari_agent_token
-printf '%s' 'token-value' | just age create aws-jp1 key=komari_agent_token
+just age create example-arm.komari_agent_token
+just age list example-arm
+just age list example-arm key=komari_agent_token
+just age edit example-arm.komari_agent_token
 ```
+
+`just age read example-arm.komari_agent_token` returns the plaintext value.
+Keep that output out of logs and shared transcripts.
 
 ### `just profile-kind <host> <kind>`
 

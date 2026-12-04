@@ -88,7 +88,7 @@ sync *args:
 deploy target *args:
   nix run .#fleet -- deploy {{target}} {{args}}
 
-# Read-only post-deployment checks — `just verify <host> [--unit <unit> ...]`
+# Read-only post-deployment checks — `just verify <host> [--builder <name>] [--unit <unit> ...]`
 verify host *args:
   nix run .#fleet -- verify {{host}} {{args}}
 
@@ -113,7 +113,7 @@ infect host *args:
   nix run .#fleet -- infect {{host}} {{args}}
 
 # Fresh NixOS install via nixos-anywhere — `just install <host> [fleet flags...]`
-# ARM example: `just install orcl-nl-arm --ssh-target root@141.144.197.33:2234 --backup-ref oci://... --dry-run`
+# ARM example: `just install arm-example --ssh-target root@203.0.113.10:22 --backup-ref oci://... --dry-run`
 # Installation stages: preflight → prepare-target → kexec → disko → install → verify.
 # Real destructive runs require --backup-ref (or explicit --allow-no-backup).
 install host *args:

@@ -1,7 +1,9 @@
 # New Host Setup
 
-This document describes the standard flow for adding a new host to the private inventory repository, then installing and managing it with
-`nixos-anywhere`, disk images, system-manager, and Colmena.
+Register the host in the private inventory, run the separately authorized
+installation if the OS needs replacing, then verify the running system after
+boot or deployment. Inventory evaluation establishes what Fleet can deploy.
+Runtime verification establishes what the host actually runs.
 
 Example host used below:
 
@@ -36,8 +38,10 @@ Key login on a custom provider port:
 ssh -p 12345 root@203.0.113.10
 ```
 
-Do not continue until initial SSH access works. `nixos-anywhere`, image upload,
-and Colmena all depend on this path.
+Confirm command execution and privileges before starting an installation.
+You can register and evaluate the inventory before SSH is available. If the
+provider key triggers a root forced command, use the supported provider login
+and check `sudo -n id -u` returns `0` before a fresh install. See [SSH access troubleshooting](./host-troubleshooting.md#provider-root-ssh-runs-a-forced-command).
 
 ## 2. Create the Host Configuration
 
@@ -47,11 +51,27 @@ Work in the private inventory:
 cd ~/deploy/fleet-private
 ```
 
-Copy a sanitized host template from the public repository:
+Scaffold and register a proxy host with its final NixOS SSH endpoint.
 
 ```shell
-cp -R ../fleet-kit/templates/fleet-inventory/hosts/proxy-example hosts/jp-proxy-01
+just inventory-add-host jp-proxy-01 --kind proxy \
+  --target-host 203.0.113.10 --target-port 2234
 ```
+
+For a general ARM server with optional Komari monitoring, use the server scaffold.
+
+```shell
+just inventory-add-host example-arm --kind server --system aarch64-linux \
+  --target-host 203.0.113.20 --target-port 2234
+```
+
+`--system` accepts `x86_64-linux` or `aarch64-linux` and defaults to the
+inventory's system when omitted. `--kind` accepts `server`, `proxy`, or
+`image`. Before building a server, fill in
+`hosts/<name>/hardware-configuration.nix` with its actual filesystems,
+bootloader, and EFI system partition (ESP) where applicable. Add Disko
+configuration for a fresh `fleet install`. For an in-place infect conversion,
+use the existing filesystems and boot mode.
 
 Edit the host file:
 
@@ -59,7 +79,7 @@ Edit the host file:
 $EDITOR hosts/jp-proxy-01/default.nix
 ```
 
-Minimal KVM host shape:
+This KVM proxy example uses BIOS GRUB on x86. On UEFI systems, declare the actual ESP mount and use a UEFI bootloader.
 
 ```nix
 {
@@ -183,6 +203,10 @@ my.monitoring.komariAgent = {
 };
 ```
 
+If the monitoring endpoint is private, use `endpointFile` with a runtime
+secret path, such as `config.sops.secrets.komari_agent_endpoint.path`, in place
+of the literal `endpoint`. Use `tokenFile` for the token.
+
 WireGuard example:
 
 ```nix
@@ -203,54 +227,31 @@ my.vpn.wireguard = {
 };
 ```
 
-## 4. Add Secrets
+## 4. Add Secrets When the Host Uses SOPS
 
-Generate secret values with the private inventory helper recipes:
-
-```shell
-just secret uuid
-just secret xray-reality
-just secret password --length 16 --mode ss2022
-just secret randstr --prefix /
-just secret wireguard
-```
-
-Create and edit the encrypted host file:
+The scaffold leaves the secrets file for you to create when the host needs
+it. Configure the private inventory's `.sops.yaml` creation rule and age
+recipients. The first `age create` writes encrypted YAML from a hidden prompt
+or stdin. If a legacy comment-only scaffold file exists, inspect it and
+remove it if it contains only scaffold comments before creating the first key.
 
 ```shell
-sops secrets/jp-proxy-01.yaml
+just age create jp-proxy-01.komari_agent_token
 git add secrets/jp-proxy-01.yaml
-```
-
-To add a known plaintext token to an existing encrypted host file:
-
-```shell
-printf '%s' 'replace-with-token' | just age create jp-proxy-01.komari_agent_token
-git add secrets/jp-proxy-01.yaml
-```
-
-The `age` helper accepts both key forms:
-
-```shell
 just age list jp-proxy-01
-just age list jp-proxy-01 key=komari_agent_token
-just age list jp-proxy-01.komari_agent_token
-just age read jp-proxy-01.komari_agent_token
-just age edit jp-proxy-01.komari_agent_token
-printf '%s' 'replace-with-token' | just age create jp-proxy-01 key=komari_agent_token
-git add secrets/jp-proxy-01.yaml
 ```
 
-Example encrypted data shape before sops encryption:
+Use the `host.key` form above or `just age create jp-proxy-01 key=komari_agent_token`.
+To generate a value directly into the helper without displaying it, use a pipe.
 
-```yaml
-xray_uuid: generated-uuid
-xray_reality_private_key: generated-reality-private-key
-xray_xhttp_path: /generated-xhttp-path
-xray_ss2022_password: generated-ss2022-password
-komari_agent_token: existing-komari-token
-wg_private_key: generated-wireguard-private-key
+```shell
+just secret uuid | just age create jp-proxy-01.xray_uuid
 ```
+
+Use `just age edit <host>.<key>` to update an existing key. Keep private age
+keys, decrypted values, and credential files outside Git, console transcripts,
+and provider command output. Stage only the encrypted YAML in the private
+inventory.
 
 If a service needs a separate sops file, keep `defaultSopsFile` for most values
 and override only that secret:
@@ -264,50 +265,28 @@ sops.secrets.komari_agent_token = {
 };
 ```
 
-Every sops file referenced by a host must exist and be tracked by git. Flakes
-evaluate tracked files, not untracked working tree files.
+Stage every SOPS file referenced by a host so that Git-backed flake evaluation
+can see it, including any file set by `sopsFile`.
 
-## 5. Register the Host
+## 5. Review the Inventory Entry
 
-Edit the private inventory index:
-
-```shell
-$EDITOR hosts/default.nix
-```
-
-Add the host under `nixos`:
-
-```nix
-jp-proxy-01 = {
-  path = ./jp-proxy-01;
-
-  deployment = {
-    targetHost = "203.0.113.10";
-    targetPort = 2234;
-    targetUser = "root";
-    buildOnTarget = true;
-    tags = ["proxy" "kvm" "jp"];
-  };
-};
-```
-
-Notes:
-
-- `targetPort` is the SSH port after NixOS is installed.
-- The first `nixos-anywhere` or image upload still uses the current provider
-  SSH port.
-- On macOS managing Linux hosts, keep `buildOnTarget = true` unless a remote
-  builder is configured.
-- Import service modules in the host file, not in the inventory index.
+The scaffold adds the deployment entry to `hosts/default.nix`. Confirm that
+`deployment.targetHost`, `targetPort`, and `targetUser` match installed NixOS,
+and that the port matches `my.server.ssh.port` unless the provider maps it
+through NAT. Record the provider OS SSH endpoint separately. Set
+`buildOnTarget = true` if the target will build its own closure. For remote
+deployment, if the selected builder will build the closure, confirm that it
+supports the host's system. Import service modules in the host module.
 
 ## 6. Validate Locally
 
-Run formatting and evaluation checks:
+Stage the host files and inventory entry in the private repo, then check that
+Fleet can see and evaluate them.
 
 ```shell
-cd ~/deploy/fleet-private
-just fmt
-just check
+git add hosts/jp-proxy-01 hosts/default.nix
+just inventory-list
+just inventory-doctor
 just eval
 ```
 
@@ -430,15 +409,21 @@ just install jp-proxy-01 \
   --dry-run
 ```
 
-For an ARM target, the default build mode is remote and syscall kexec is
-enabled automatically. The explicit form is:
+For ARM, the default build mode is remote and kexec uses the syscall. This
+example gives the provider login explicitly. It must have a real SSH shell
+and noninteractive root `sudo`; unrestricted root SSH also works.
+
+ARM install preflight also checks the Disko device, UEFI firmware, root SSH
+key configuration, and serial recovery. Set up `console=ttyAMA0`, the
+`serial-getty@ttyAMA0` service, and the root console login before installing.
+Keep recovery credentials in the private inventory's secret workflow.
 
 ```shell
-just install orcl-nl-arm \
-  --ssh-target root@141.144.197.33:2234 \
+just install example-arm \
+  --ssh-target ubuntu@203.0.113.20:22 \
   --build-on remote \
   --kexec-syscall \
-  --backup-ref 'oci://<boot-volume-backup-or-full-backup-id>' \
+  --backup-ref 'oci://<boot-volume-backup-id>' \
   --dry-run
 ```
 
@@ -459,19 +444,20 @@ unreachable.
 Preparation is limited to installing `kexec-tools` on Debian/Ubuntu and does
 not erase the disk. The flow then tracks `kexec`, `disko`, and `install` as
 separate nixos-anywhere phases; `disko` erases the target disk. A real run must
-include the provider backup reference via `--backup-ref`; use `--allow-no-backup`
-only to explicitly accept the absence of a recovery point. Review the dry-run
-and use `--yes` only for the explicit operation. The original SSH port is
-passed with `--ssh-port`, kexec and installer SSH use port 22 by default, and
-final NixOS SSH uses the host configuration's port.
+record the provider backup reference via `--backup-ref`, or explicitly accept
+the absence of a recovery point with `--allow-no-backup`. Review the target,
+disk, dry-run, and recovery path within the authorized scope before using
+`--yes`. `--ssh-target` selects the provider OS login and port. The installer
+uses root on port 22 by default (`--post-kexec-ssh-port`), and verification
+uses root on the final NixOS SSH port from the host configuration.
 
 When a phase fails, inspect `.fleet/logs/install-<host>/` and resume with the
 same backup flag, for example:
 
 ```shell
-just install orcl-nl-arm \
-  --ssh-target root@141.144.197.33:2234 \
-  --backup-ref 'oci://<backup-id>' \
+just install example-arm \
+  --ssh-target ubuntu@203.0.113.20:22 \
+  --backup-ref 'oci://<boot-volume-backup-id>' \
   --resume --from-stage install --yes
 ```
 
@@ -480,23 +466,8 @@ destructive retry with `--retry-destructive`; selecting it first probes the
 phase's SSH endpoint, saves fresh failure state, and requires typing the stage
 name again before repeating the operation.
 
-For a direct manual invocation without the fleet stage runner:
-
-```shell
-nixos-anywhere --flake .#jp-proxy-01 root@203.0.113.10
-```
-
-Use the current provider SSH port if it is not 22:
-
-```shell
-nixos-anywhere --flake .#jp-proxy-01 -p 12345 root@203.0.113.10
-```
-
-After installation, deploy through Colmena on the target NixOS SSH port:
-
-```shell
-just deploy jp-proxy-01
-```
+If SSH disappears, inspect serial output and establish which system booted
+before resuming. See [boot and OCI recovery](./host-troubleshooting.md#diagnose-a-boot-failure-from-serial).
 
 ## Scenario C: Convert Provider Debian With nixos-infect
 
@@ -504,41 +475,18 @@ Use this when the provider can boot Debian or Ubuntu and root SSH works, but
 `nixos-anywhere` kexec runs out of memory or raw disk images are too hard to
 debug without VNC.
 
-Register the host as a normal deployed host, not an image host:
-
-```nix
-jp-proxy-01 = {
-  image = false;
-  path = ./jp-proxy-01;
-
-  deployment = {
-    targetHost = "203.0.113.10";
-    targetPort = 2234;
-    targetUser = "root";
-    buildOnTarget = false;
-    tags = ["proxy" "kvm" "jp"];
-  };
-};
-```
-
-Run the full synchronous flow:
+Use a normal deployed `server` or `proxy` entry with the provider disk's root
+UUID and boot layout. Review the plan with the current provider SSH port and
+the target's architecture on the selected builder.
 
 ```shell
-just infect jp-proxy-01 root@203.0.113.10 builder
+just infect jp-proxy-01 --ssh-target root@203.0.113.10:2222 \
+  --builder x86-builder --dry-run
 ```
 
-If the provider SSH port is not 22:
-
-```shell
-nix run .#fleet -- infect jp-proxy-01 root@203.0.113.10 \
-  --builder builder \
-  --current-port 2222
-```
-
-The command stages minimal NixOS with `nixos-infect`, reboots, waits for the
-configured NixOS SSH port, then deploys the full fleet configuration from the
-remote builder. Use `--stage` and `--stop-after` to recover from an interrupted
-stage instead of restarting from scratch.
+The authorized flow boots a minimal NixOS migration system, waits for SSH on
+the configured NixOS port, deploys the full Colmena configuration, then checks
+health before cleanup.
 
 See [infect-host-flow.md](./infect-host-flow.md) for the complete stage and
 recovery reference.
@@ -569,19 +517,18 @@ Provider public TCP 31443 -> host TCP 443
 
 Do not put real provider mappings in the public repository.
 
-## After Installation
+## Verify After Installation and Deployment
 
-Deploy a single host:
-
-```shell
-just deploy jp-proxy-01
-```
-
-Deploy by Colmena tag:
+Confirm SSH on the final port after installation. Once the full configuration
+is deployed, check runtime health against the intended Colmena output. For a
+builder-based deployment, use the same builder and deployed inventory snapshot.
 
 ```shell
-colmena apply --on @proxy
+just verify jp-proxy-01 --builder x86-builder --strict-generation \
+  --unit xray.service --unit komari-agent.service
 ```
 
-If evaluation uses old module options or a path input does not refresh, see
-[host-troubleshooting.md](./host-troubleshooting.md).
+Omit `--builder` for a deployment from the local inventory. Specify only the
+units this host needs. Strict verification checks the expected generation as
+well as the running system profile, D-Bus and systemd unit health. Review the
+SSH or runtime evidence before repeating an install or deployment. See [Host Troubleshooting](./host-troubleshooting.md).

@@ -1,17 +1,16 @@
 ---
 name: add-host
 description: >-
-  Add a NixOS host to a fleet-kit private inventory (proxy or image kind).
-  Use when the user wants a new VPS/host, register inventory, scaffold
-  hosts/<name>, secrets placeholder, or inventory add-host.
+  Scaffold and register a NixOS server, proxy, or image host in a private
+  fleet-kit inventory. Use for new VPS inventory entries and host configuration.
 ---
 
 # Add host
 
 ## When to use
 
-- New machine in a **private inventory** (not inside `fleet-kit` itself)
-- User says add host / new VPS / register server
+- Add a new machine to a private inventory.
+- Treat inventory registration, authorized installation, and runtime verification as separate operations.
 
 ## Prerequisites
 
@@ -21,62 +20,56 @@ description: >-
 
 ## Ask (if missing)
 
-1. **name** — inventory key, e.g. `aws-sg2` (`[a-zA-Z][a-zA-Z0-9_-]*`)
-2. **kind** — `proxy` (default) or `image`
-3. **targetHost** / **targetPort** / **targetUser** (default port `2234`, user `root`)
-4. **tags** — e.g. `proxy`, `kvm`
+1. Inventory name matching `[a-zA-Z][a-zA-Z0-9_-]*`, for example `example-arm`.
+2. Host kind `server`, `proxy` (default), or `image`.
+3. System `aarch64-linux` or `x86_64-linux`. Omitting `--system` inherits the inventory default.
+4. Final NixOS SSH address, port (default `2234`), user (default `root`), and optional tags. Record the current provider login separately.
 
 ## Steps
 
-1. Scaffold + register:
+1. Scaffold the host and register it in `hosts/default.nix`.
 
    ```shell
-   just inventory-add-host <name> --target-host <ip> --kind proxy
-   # or:
-   nix run .#fleet -- inventory add-host <name> --target-host <ip> --kind proxy
-   # richer template copy:
-   just inventory-add-host <name> --target-host <ip> --kind proxy --from-template
+   just inventory-add-host example-arm --kind server --system aarch64-linux \
+     --target-host 203.0.113.20 --target-port 2234
    ```
 
-2. Edit `hosts/<name>/default.nix`:
-   - modules / proxy inbounds / disk device
-   - Do **not** paste long proxy theory here — see [docs/setup-host.md](../../docs/setup-host.md)
+2. Edit `hosts/<name>/default.nix` and supply the actual hardware configuration. The `server` scaffold expects `hosts/<name>/hardware-configuration.nix` with the host's filesystems and bootloader. Select only the services this host needs. See [New Host Setup](../../docs/setup-host.md).
 
-3. Secrets (if host uses sops):
+3. For each declared SOPS secret, import the value from the hidden prompt or stdin. The first `age create` writes the encrypted file directly. Stage the encrypted YAML before evaluation.
 
    ```shell
-   sops secrets/<name>.yaml
-   git add secrets/<name>.yaml
+   just age create example-arm.komari_agent_token
+   git add secrets/example-arm.yaml
    ```
 
-4. Verify:
+4. Stage the host module, hardware configuration and inventory index in the private repo, then evaluate.
 
    ```shell
-   just eval
+   git add hosts/example-arm hosts/default.nix
+   just inventory-list
    just inventory-doctor
-   # optional:
-   just secrets-audit --host <name>
+   just eval
    ```
 
-5. Commit inventory changes (private repo only).
+5. For an explicitly authorized install, review the dry-run and recovery path. Follow the appropriate [installation procedure](../../docs/setup-host.md). After deploying, verify from the same builder context.
+
+   ```shell
+   just verify example-arm --builder arm-builder --strict-generation
+   ```
 
 ## Verify
 
-- [ ] Host appears in `just inventory-list`
-- [ ] `hosts/default.nix` has deployment block
-- [ ] `just eval` lists the host (or only fails on missing tracked sops file — then create + `git add`)
-- [ ] No real secrets committed as plaintext
+- [ ] The host appears in `just inventory-list`, and `hosts/default.nix` records the intended architecture and final SSH endpoint.
+- [ ] The staged hardware and encrypted secrets are available to flake evaluation.
+- [ ] If installation was authorized and completed, verify SSH, the intended Colmena generation, and any required services.
 
 ## Common failures
 
 | Symptom | Action |
 |---|---|
 | `host already registered` | Pick another name or edit existing host |
-| eval fails missing sops file | Create encrypted file, `git add` |
+| Eval fails on a missing SOPS file | Create the first encrypted key with `just age create <host>.<key>` and stage the YAML |
 | unknown option from kit module | `nix flake update fleetkit` then retry |
 | Deploy issues after add | Use skill `debug-deploy` |
 
-## Not this skill
-
-- Changing public modules → work in `fleet-kit`, then update private lock
-- Infect / image pipeline → `docs/infect-host-flow.md` / `docs/image-host-checklist.md`

@@ -82,6 +82,10 @@ def xhttp_profile_settings(host, inbound_name, inbound, secrets):
     }
 
 
+def _client_port(inbound):
+    return inbound.get("clientPort", inbound.get("listenPort"))
+
+
 def vless_uri(host, host_address, inbound_name, inbound, secrets, fingerprint, profile_name=None):
     uuid = secret_value(secrets, inbound.get("uuidFile"), f"{host}.{inbound_name}")
     label = profile_name or f"{host}-{inbound_name}"
@@ -121,14 +125,14 @@ def vless_uri(host, host_address, inbound_name, inbound, secrets, fingerprint, p
         query["security"] = "none"
 
     query_string = urlencode(query, doseq=True)
-    return f"vless://{quote(uuid, safe='')}@{host_address}:{inbound['listenPort']}?{query_string}#{quote(label)}"
+    return f"vless://{quote(uuid, safe='')}@{host_address}:{_client_port(inbound)}?{query_string}#{quote(label)}"
 
 
 def ss_uri(host, host_address, inbound_name, inbound, secrets, profile_name=None):
     password = secret_value(secrets, inbound.get("passwordFile"), f"{host}.{inbound_name}")
     label = profile_name or f"{host}-{inbound_name}"
     userinfo = base64.urlsafe_b64encode(f"{inbound['method']}:{password}".encode()).decode().rstrip("=")
-    return f"ss://{userinfo}@{host_address}:{inbound['listenPort']}#{quote(label)}"
+    return f"ss://{userinfo}@{host_address}:{_client_port(inbound)}#{quote(label)}"
 
 
 def xray_profile_entries(host, host_address, secrets, args):
@@ -146,7 +150,7 @@ def xray_profile_entries(host, host_address, secrets, args):
             "tag": inbound.get("tag"),
             "protocol": inbound_type,
             "address": host_address,
-            "port": inbound.get("listenPort"),
+            "port": _client_port(inbound),
         }
 
         if inbound_type == "vless":

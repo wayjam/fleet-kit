@@ -104,15 +104,18 @@ the target, use a boot-only activation and reboot manually:
 ```shell
 just deploy <host> --builder default --activation boot
 # Reboot the host through the already-confirmed access path.
-just verify <host> --unit komari-agent.service --unit xray.service  # on proxy hosts
+just verify <host> --builder default --strict-generation --unit komari-agent.service
 ```
 
-`--activation boot` sets the next-boot generation; it does not reboot the host.
-Do not retry a failed online `apply` until the post-apply probe has established
-whether the target generation became active. `just verify` is read-only and
-checks the running generation, D-Bus implementation and bus, failed systemd
-units, plus any explicitly requested units. If SSH or the probe is unavailable,
-the state is unknown; do not treat that as permission to reboot or retry.
+`--activation boot` sets the next-boot generation and leaves the reboot to the
+operator. After a failed online `apply`, inspect the probe to see whether the
+target generation became active before retrying. `just verify` checks the
+running generation, boot profile, D-Bus, failed systemd units, and any
+explicitly requested units. `--builder` evaluates the Colmena output from the
+builder's existing snapshot and probes from that builder. Use the snapshot
+from the deployment you are verifying. By default, a healthy runtime with
+configuration drift reports a warning. `--strict-generation` fails on a
+generation mismatch. If evaluation or SSH fails, recover observability first.
 
 ## Host File References an Untracked Secret
 
@@ -137,6 +140,12 @@ just check
 ```
 
 Apply the same rule to any secret with an explicit `sopsFile`.
+
+If the encrypted file is absent, create its first key directly with
+`just age create <host>.<key>`. If a legacy scaffold left a comment-only
+file, inspect it first and remove it if it contains only scaffold comments
+before creating the first encrypted key. Keep the age private key and raw
+secret values outside Git and diagnostic output.
 
 ## Disko Option Does Not Exist
 
@@ -217,6 +226,27 @@ Options:
 - Use a Linux remote builder.
 - Use `nixos-anywhere` so the target host performs the Linux installation.
 - For disk images, build on Linux or use a configured remote builder.
+
+## Host and Builder Architectures Differ
+
+Compare `uname -m` on the provider OS, the declared host system, and the
+builder's Nix system. `aarch64` maps to `aarch64-linux` and `x86_64` maps to
+`x86_64-linux`. First evaluate the host from the private inventory, then run
+the second block on the chosen Linux builder.
+
+```shell
+nix eval --raw .#nixosConfigurations.example-arm.pkgs.stdenv.hostPlatform.system
+```
+
+```shell
+uname -m
+nix eval --impure --expr builtins.currentSystem
+```
+
+For the infect bootstrap, select a builder of the matching Linux system.
+An x86 builder can connect to an ARM target while still producing an x86
+migration closure. For an ARM fresh install, check the configured Disko
+device and the target's UEFI firmware as part of install preflight.
 
 ## Temporary Linux Remote Builder
 
@@ -487,20 +517,136 @@ cd ~/deploy/fleet-private
 just image-remote image-example linux-builder
 ```
 
+
+## Provider Root SSH Runs a Forced Command
+
+Public-key authentication can succeed while cloud-init or sshd runs a
+forced command that tells the client to log in as the provider user. Check that
+SSH actually executes the requested command. For `fleet install`, use an
+unrestricted root login or a provider login with a working shell and
+noninteractive root `sudo`.
+
+```shell
+ssh -p 22 root@203.0.113.20 'id -u'
+ssh -p 22 ubuntu@203.0.113.20 'sudo -n id -u'
+```
+
+The appropriate login returns `0`. Pass it to `install --ssh-target`. The
+installer and final NixOS use the root login on their respective ports.
+`fleet infect` needs unrestricted root SSH to the current provider OS.
+
+## Diagnose a Boot Failure From Serial
+
+Start with a fresh capture from the provider serial console and identify the
+last stage reached. OCI console history includes early boot output. Use an
+interactive serial connection if you need to watch a new boot or log in.
+On OCI ARM, check that the installed system sends kernel output to `ttyAMA0`
+and configures a serial getty when console login is required. Redact private
+IDs, addresses and secrets from serial logs before sharing them. See [OCI console history](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/displayingconsole.htm).
+
+### UEFI stops before loading NixOS
+
+From the provider OS or rescue environment, use `lsblk -f` and
+`findmnt --mountpoint /boot` or `findmnt --mountpoint /boot/efi` to locate the
+root filesystem and ESP. For an offline disk mounted under `/mnt`, check the
+mounts under `/mnt/boot` or `/mnt/boot/efi`. If `/boot` is missing or empty,
+check the mounts before reinstalling the bootloader. The ESP must be mounted
+where the bootloader expects it. Check that it contains the EFI loader for
+the target architecture (`BOOTAA64.EFI` on ARM or `BOOTX64.EFI` on x86 when
+using the removable path) and that the intended generation's boot files exist.
+
+A systemd userspace soft reboot skips firmware, so use a firmware reboot to
+verify a change to the EFI boot path. If a guest reboot stalls, capture serial
+output before an authorized provider reboot or power cycle. Check for fresh
+UEFI and kernel output and verify the guest boot. [OCI instance actions](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/instance/action.html)
+
+### NixOS loads but provider OS services still run
+
+On NixOS 26.05, the default systemd initrd skips classic lustrate. An
+unconsumed `/etc/NIXOS_LUSTRATE` and missing `/old-root` can explain why
+Debian or Ubuntu units remain and the new SSH services fail. Check the
+migration generation and disk state before another reboot or cleanup. The
+scripted initrd setting belongs in the first-boot migration configuration. [NixOS-Infect Host Flow](./infect-host-flow.md#host-requirements)
+
+### NixOS reaches userspace but SSH is unavailable
+
+Check `sshd`, the listening socket and firewall from the guest console, then
+verify external network rules and any port forwarding. [SSH endpoints by stage](#colmena-cannot-connect-after-installation)
+
+OCI agent plugin `RUNNING` can be stale after a boot attempt. A Run Command
+execution in `ACCEPTED` has yet to prove that the guest executed it. Check the
+specific command's execution, exit code, and expected output before using it
+as evidence. If the result is unavailable, use serial evidence or a verified
+SSH session. See [OCI Run Command](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/runningcommands.htm).
+
+## Recover an OCI Instance by Replacing Its Boot Source
+
+In the verified ARM recovery, the OCI `UpdateInstance` API replaced the boot
+source with a compatible image while preserving the old boot volume. This
+causes downtime. Confirm authorization for the exact instance and source image,
+check the OCI profile and region, and record the instance OCID, VNIC and IP
+addresses, current boot volume, and private recovery references before the
+change. OCI documents image compatibility and IAM requirements. [OCI boot-volume replacement](https://docs.oracle.com/en-us/iaas/Content/Compute/Tasks/replacingbootvolume.htm)
+
+Set the variables below privately. The example changes the selected instance's
+boot source and retains its previous volume. The volume size in the observed
+recovery was 150 GiB. Choose the size for the instance you're recovering.
+
+```shell
+oci --config-file "$oci_config_path" compute instance \
+  update-instance-update-instance-source-via-image-details \
+  --instance-id "$instance_ocid" \
+  --source-details-image-id "$recovery_image_ocid" \
+  --source-details-is-preserve-boot-volume-enabled true \
+  --source-details-boot-volume-size-in-gbs "$boot_volume_size_gib" \
+  --update-operation-constraint ALLOW_DOWNTIME \
+  --wait-for-state RUNNING
+```
+
+Verify the result with fresh OCI queries and guest access. `oci compute
+instance get` confirms the instance OCID, `oci compute instance list-vnics`
+confirms the VNIC and IP, and `oci compute boot-volume-attachment list` shows
+the active boot-volume attachment. The observed recovery kept the same
+instance and IP and showed the new boot volume `ATTACHED`. Confirm the new
+guest's SSH host fingerprint through a trusted path and check SSH on the
+provider port before starting another installation. [OCI CLI image-source update](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/compute/instance/update-instance-update-instance-source-via-image-details.html)
+
+Keep the preserved volumes until the replacement is healthy and the operator
+explicitly authorizes cleanup of specific old volume OCIDs. Check each volume
+and its attachment state by OCID. The old volumes in this recovery were
+`AVAILABLE` and unattached. If an old volume is still attached for recovery,
+unmount it, confirm the matching old attachment is in the approved scope,
+detach it, and wait for detach to complete. Keep the active boot volume and
+any recovery backup outside the deletion scope. For each approved, unattached
+old boot volume, delete by its exact OCID and wait for `TERMINATED`.
+
+```shell
+oci --config-file "$oci_config_path" bv boot-volume delete \
+  --boot-volume-id "$confirmed_old_boot_volume_ocid" \
+  --wait-for-state TERMINATED
+```
+
+After cleanup, confirm that the replacement boot volume is still attached and
+the instance remains healthy. [OCI CLI boot-volume deletion](https://docs.oracle.com/en-us/iaas/tools/oci-cli/latest/oci_cli_docs/cmdref/bv/boot-volume/delete.html)
+
 ## Colmena Cannot Connect After Installation
 
-Check these items in order:
+Check the SSH endpoint for the current stage. The provider OS uses the
+initial user and port from `--ssh-target`. `fleet install` uses root on the
+installer port (`--post-kexec-ssh-port`, default `22`) between kexec and the
+final reboot. The installed system and Colmena use the final NixOS endpoint,
+usually root on `2234`. An open SSH port can belong to the wrong environment.
+Check `/etc/os-release` and the system profile before resuming a phase. The
+kexec installer reports `VARIANT_ID=installer` in `/etc/os-release`.
 
-1. The host is reachable on the installed SSH port:
+```shell
+ssh -p 2234 root@203.0.113.20 'nixos-version; readlink -f /run/current-system'
+```
 
-   ```shell
-   ssh -p 2234 root@203.0.113.10
-   ```
-
-2. `deployment.targetPort` matches `my.server.ssh.port`.
-3. The firewall allows the SSH port.
-4. The deployed host has the expected authorized keys.
-5. NAT provider port mapping, if any, forwards to the internal SSH port.
+Check that `deployment.targetPort` matches `my.server.ssh.port` for direct
+SSH, and check the guest firewall, OCI network rules, authorized keys, and
+any provider NAT mappings. For a builder-based deployment, test access from
+the builder as well as the controller.
 
 Inspect declared ports:
 

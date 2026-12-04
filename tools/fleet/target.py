@@ -8,8 +8,11 @@ import base64
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from uuid import uuid4
 
 from common import die
 from known_hosts import clear_local_known_host
@@ -48,15 +51,16 @@ def normalize_ssh_target(value, default_port=22, default_user="root"):
     return user, host, port, raw_port
 
 
-def ssh_base(user, host, port, *, timeout=30):
+def ssh_base(user, host, port, *, timeout=30, options=()):
     """Return the base SSH command-line for ``user@host:port``."""
     clear_local_known_host(host, port)
     ssh_bin = "/usr/bin/ssh" if Path("/usr/bin/ssh").exists() else "ssh"
     return [
         ssh_bin,
+        *options,
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
-        "-o", f"ConnectTimeout={int(timeout)}",
+        "-o", f"ConnectTimeout={max(1, int(timeout))}",
         "-o", "ConnectionAttempts=1",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=4",
@@ -73,16 +77,19 @@ def _should_retry_ssh(exc):
     return isinstance(exc, subprocess.CalledProcessError) and exc.returncode == 255
 
 
-def target_run(user, host, port, script, *, timeout=30, input_text=None, capture_output=False, retries=SSH_RETRIES):
-    """Execute *script* on the target via SSH."""
+def target_run(
+    user, host, port, script, *, timeout=30, command_timeout=None,
+    input_text=None, capture_output=False, retries=SSH_RETRIES,
+):
+    """Execute *script* on the target via SSH with an optional per-attempt deadline."""
     argv = [*ssh_base(user, host, port, timeout=timeout), "set -eu; " + script]
     printable = " ".join(shlex.quote(str(a)) for a in argv)
     print(f"+ {printable}", file=sys.stderr)
     for attempt in range(retries + 1):
         try:
             if capture_output:
-                return subprocess.check_output(argv, input=input_text, text=True)
-            subprocess.run(argv, input=input_text, text=True, check=True)
+                return subprocess.check_output(argv, input=input_text, text=True, timeout=command_timeout)
+            subprocess.run(argv, input=input_text, text=True, check=True, timeout=command_timeout)
             return ""
         except subprocess.CalledProcessError as exc:
             if not _should_retry_ssh(exc) or attempt >= retries:
@@ -114,14 +121,97 @@ def target_read_text(user, host, port, path, *, timeout=30):
 # ---------------------------------------------------------------------------
 
 
-def ssh_probe(user, host, port, *, timeout=8):
-    """Return ``True`` if an SSH connection to the target succeeds."""
-    result = subprocess.run(
-        [*ssh_base(user, host, port, timeout=timeout), "true"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+@dataclass(frozen=True)
+class SSHProbe:
+    handshake: str
+    authentication: str
+    command: str
+    detail: str = ""
+    output: str = ""
+
+    @property
+    def ok(self):
+        return self.command == "ok"
+
+    def summary(self):
+        status = (
+            f"handshake={self.handshake}, auth={self.authentication}, "
+            f"command={self.command}"
+        )
+        return f"{status} ({self.detail})" if self.detail else status
+
+
+def probe_ssh(user, host, port, script="true", *, timeout=8):
+    """Observe a fresh SSH handshake, authentication, and remote command execution."""
+    marker = f"fleet-ssh-{uuid4().hex}"
+    with tempfile.TemporaryDirectory(prefix="fleet-ssh-") as temp:
+        # Keep this client's handshake trace separate from ProxyJump and remote stderr.
+        trace_path = Path(temp) / "ssh.log"
+        options = (
+            "-v", "-E", str(trace_path), "-T", "-o", "ControlPath=none",
+            "-o", "ClearAllForwardings=yes",
+        )
+        argv = [
+            *ssh_base(user, host, port, timeout=timeout, options=options),
+            f"set -eu; printf '%s\\n' {marker}; {script}",
+        ]
+        try:
+            result = subprocess.run(
+                argv, stdin=subprocess.DEVNULL, capture_output=True,
+                text=True, errors="replace", timeout=timeout,
+            )
+            stdout, stderr, returncode = result.stdout, result.stderr, result.returncode
+        except subprocess.TimeoutExpired as exc:
+            stdout = (exc.stdout or b"").decode(errors="replace")
+            stderr = (exc.stderr or b"").decode(errors="replace")
+            returncode = None
+        except OSError as exc:
+            return SSHProbe("not-observed", "not-reached", "unavailable", str(exc))
+        trace = trace_path.read_text(errors="replace") if trace_path.exists() else ""
+
+    lines = stdout.splitlines(keepends=True)
+    marker_index = next((i for i, line in enumerate(lines) if line.rstrip("\r\n") == marker), None)
+    authenticated = (
+        marker_index is not None or "Authenticated to " in trace or "Authentication succeeded" in trace
     )
-    return result.returncode == 0
+    if authenticated or "SSH2_MSG_NEWKEYS received" in trace or "Authentications that can continue:" in trace:
+        handshake = "complete"
+    elif "Remote protocol version " in trace or "Connection established." in trace:
+        handshake = "incomplete"
+    else:
+        handshake = "not-observed"
+
+    if authenticated:
+        authentication = "accepted"
+    elif "Permission denied (" in trace or "No more authentication methods to try" in trace:
+        authentication = "rejected"
+    elif handshake == "complete":
+        authentication = "incomplete"
+    else:
+        authentication = "not-reached"
+
+    output = "" if marker_index is None else "".join(lines[marker_index + 1:])
+    if returncode is None:
+        command = "timeout"
+        detail = f"SSH operation exceeded {timeout:g}s"
+    elif marker_index is None:
+        command = "unavailable"
+        messages = [line for line in (trace + "\n" + stderr).splitlines() if not line.startswith("debug")]
+        messages.extend(stdout.splitlines())
+        detail = " ".join(message.strip() for message in messages if message.strip())[:500]
+        detail = detail or f"remote command marker missing, SSH exit {returncode}"
+    elif returncode != 0:
+        command = "failed"
+        detail = f"SSH exit {returncode}"
+    else:
+        command = "ok"
+        detail = ""
+    return SSHProbe(handshake, authentication, command, detail, output)
+
+
+def ssh_probe(user, host, port, *, timeout=8):
+    """Return ``True`` if SSH can run a command on the target."""
+    return probe_ssh(user, host, port, timeout=timeout).ok
 
 
 def wait_ssh_down(user, host, port, *, timeout=120, poll_interval=3):
@@ -131,11 +221,11 @@ def wait_ssh_down(user, host, port, *, timeout=120, poll_interval=3):
     and we wait until the target stops responding before polling for it to
     come back up.  If the host is already down, returns immediately.
     """
-    deadline = time.time() + int(timeout)
-    while time.time() < deadline:
-        if not ssh_probe(user, host, port, timeout=5):
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if not ssh_probe(user, host, port, timeout=min(5, remaining)):
             return
-        time.sleep(poll_interval)
+        time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
 
 
 def wait_ssh_up(user, host, port, *, timeout=600, poll_interval=5):
@@ -143,11 +233,11 @@ def wait_ssh_up(user, host, port, *, timeout=600, poll_interval=5):
 
     After a reboot, call :func:`wait_ssh_down` first, then this function.
     """
-    deadline = time.time() + int(timeout)
-    while time.time() < deadline:
-        if ssh_probe(user, host, port, timeout=8):
+    deadline = time.monotonic() + timeout
+    while (remaining := deadline - time.monotonic()) > 0:
+        if ssh_probe(user, host, port, timeout=min(8, remaining)):
             return
-        time.sleep(poll_interval)
+        time.sleep(max(0, min(poll_interval, deadline - time.monotonic())))
     die(f"timed out waiting for SSH on {user}@{host}:{port}")
 
 

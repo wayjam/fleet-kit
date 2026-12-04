@@ -103,9 +103,27 @@ def _edit_value(value):
         Path(tmp).unlink(missing_ok=True)
 
 
+def _is_inventory_placeholder(path):
+    if path.parent != repo_root() / "secrets" or path.suffix != ".yaml":
+        return False
+    if path.is_symlink() or not path.is_file():
+        return False
+
+    host = path.stem
+    expected = (
+        f"# Create with: sops secrets/{host}.yaml\n"
+        f"# or: nix run .#fleet -- age create {host}\n"
+    ).encode()
+    with path.open("rb") as file:
+        return file.read(len(expected) + 1) == expected
+
+
 def cmd_age(args, config):
     path, key = _target(args)
-    data = {} if args.age_command == "create" and not path.exists() else _load(path, config)
+    if args.age_command == "create" and (not path.exists() or _is_inventory_placeholder(path)):
+        data = {}
+    else:
+        data = _load(path, config)
 
     if args.age_command == "list":
         keys = sorted(data)

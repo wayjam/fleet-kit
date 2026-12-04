@@ -87,6 +87,8 @@ def build_parser():
     # -- verify ---------------------------------------------------------------
     p = sub.add_parser("verify", help="read-only post-deployment host verification")
     p.add_argument("host")
+    p.add_argument("--builder", default="", help="verify against the already synced inventory on this builder")
+    add_builder_options(p)
     p.add_argument(
         "--unit",
         action="append",
@@ -96,7 +98,7 @@ def build_parser():
     p.add_argument(
         "--strict-generation",
         action="store_true",
-        help="fail unless the running generation exactly matches the current local configuration",
+        help="fail unless the running generation matches the evaluated Colmena configuration",
     )
     p.set_defaults(func=cmd_verify)
 
@@ -333,11 +335,12 @@ def build_parser():
     p.add_argument("host", help="inventory key / hostname (e.g. aws-sg2)")
     p.add_argument(
         "--kind",
-        choices=("proxy", "image"),
+        choices=("proxy", "image", "server"),
         default="proxy",
         help="host skeleton kind (default: proxy)",
     )
-    p.add_argument("--target-host", default="", help="deployment.targetHost (default placeholder)")
+    p.add_argument("--system", choices=("x86_64-linux", "aarch64-linux"), help="host architecture (default: inventory default)")
+    p.add_argument("--target-host", default="", help="deployment.targetHost (default: inventory name for server)")
     p.add_argument("--target-port", type=int, default=2234)
     p.add_argument("--target-user", default="root")
     p.add_argument("--tag", action="append", default=[], help="deployment tag (repeatable)")
@@ -349,7 +352,7 @@ def build_parser():
     p.add_argument(
         "--from-template",
         action="store_true",
-        help="copy hosts/proxy-example or image-example instead of minimal skeleton",
+        help="use the full example template for proxy or image hosts",
     )
     p.set_defaults(func=cmd_inventory)
 

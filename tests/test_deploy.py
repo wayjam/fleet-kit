@@ -78,32 +78,33 @@ class DbusPreflightTests(unittest.TestCase):
 class PostApplyDiagnosticTests(unittest.TestCase):
     def setUp(self):
         self.ctx = SimpleNamespace(data={"deploy_target": "aws-sg1"})
+        self.node = {
+            "dbus": "broker",
+            "generation": "/nix/store/target-system",
+            "deployment": {"targetHost": "203.0.113.20"},
+        }
 
-    @patch.object(deploy, "host_deployment", return_value={"targetHost": "203.0.113.20"})
-    @patch.object(deploy, "eval_host_raw", side_effect=lambda _host, path, _default: {
-        "services.dbus.implementation": "broker",
-        "system.build.toplevel": "/nix/store/target-system",
-    }[path])
+    @patch.object(deploy, "_colmena_node")
     @patch.object(
         deploy,
         "_target_output",
         return_value="generation=/nix/store/target-system\nsystem_profile=/nix/store/target-system\nrunning_dbus=dbus\nfailed_units=\nbus=ok",
     )
-    def test_reports_reboot_required_only_if_target_generation_active(self, _probe, _eval, _deployment):
+    def test_reports_reboot_required_only_if_target_generation_active(self, probe, node):
+        node.return_value = self.node
         result = deploy._post_apply_diagnostic(self.ctx, "exit 4")
         self.assertIn("controlled reboot required", result)
+        node.assert_called_once_with(self.ctx, "aws-sg1")
+        self.assertEqual(probe.call_args.args[1], self.node["deployment"])
 
-    @patch.object(deploy, "host_deployment", return_value={"targetHost": "203.0.113.20"})
-    @patch.object(deploy, "eval_host_raw", side_effect=lambda _host, path, _default: {
-        "services.dbus.implementation": "broker",
-        "system.build.toplevel": "/nix/store/target-system",
-    }[path])
+    @patch.object(deploy, "_colmena_node")
     @patch.object(
         deploy,
         "_target_output",
         return_value="generation=/nix/store/old-system\nsystem_profile=/nix/store/old-system\nrunning_dbus=dbus\nfailed_units=\nbus=ok",
     )
-    def test_does_not_recommend_reboot_when_target_generation_not_active(self, _probe, _eval, _deployment):
+    def test_does_not_recommend_reboot_when_target_generation_not_active(self, _probe, node):
+        node.return_value = self.node
         result = deploy._post_apply_diagnostic(self.ctx, "exit 4")
         self.assertIn("target generation is not active", result)
 

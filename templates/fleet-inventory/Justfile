@@ -79,6 +79,10 @@ sync *args:
 deploy target *args:
   nix run .#fleet -- deploy {{target}} {{args}}
 
+# Read-only post-deployment checks — `just verify <host> [--builder <name>] [--unit <unit> ...]`
+verify host *args:
+  nix run .#fleet -- verify {{host}} {{args}}
+
 # Deploy to all Colmena hosts (stages: sync→lock→apply) — `just deploy-all [fleet flags...]`
 deploy-all *args:
   nix run .#fleet -- deploy-all {{args}}
