@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import tempfile
@@ -75,6 +76,26 @@ class InfectTests(unittest.TestCase):
             ):
                 cleanup.run(ctx)
             delete.assert_not_called()
+
+    def test_node_identity_uses_the_inventory_host_not_the_ssh_target(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            mapped = root / "node-age/example-host.txt"
+            mapped.parent.mkdir()
+            mapped.write_text("mapped-key\n")
+            shared = root / "node-age.txt"
+            shared.write_text("shared-key\n")
+            config = {"paths": {
+                "node_age_key": str(shared),
+                "node_age_keys": {"example-host": str(mapped)},
+            }}
+            args = SimpleNamespace(timeout=10)
+            with (
+                patch.object(infect, "target_run") as run,
+                patch.object(infect, "target_mark_stage"),
+            ):
+                infect.install_node_age_key("root", "203.0.113.10", 22, config, args, "example-host")
+        self.assertEqual(base64.b64decode(run.call_args.kwargs["input_text"]).decode(), "mapped-key\n")
 
 
 if __name__ == "__main__":

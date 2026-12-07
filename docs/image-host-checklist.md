@@ -221,20 +221,31 @@ the image after formatting:
 my.secrets.sopsAgeKey.enable = true;
 ```
 
-The fleet image builder copies the private inventory's local node age key into:
+The fleet image builder copies the host's node age identity into:
 
 ```text
 /etc/sops/age/key.txt
 ```
 
-Keep the private key under the private inventory's `local/` directory. Do not
-track it in git. Encrypt host secret files to both the operator age key and the
-node age recipient in `.sops.yaml`.
+Unmapped hosts use the shared `paths.node_age_key` (`local/node-age.txt`). To
+give a host its own identity, map it in the private inventory's `fleet.toml`:
 
-Verify before building:
+```toml
+[paths.node_age_keys]
+example-host = "local/keys/example-host.agekey"
+```
+
+A missing mapped key fails the build. Keep node keys under `local/keys`,
+which the builder excludes from source sync. For remote non-KVM builds,
+`fleet image` sends the selected key over SSH to a private job file and
+removes that file when the job finishes. Encrypt host secret files to both
+the operator age key and the host's node age recipient in `.sops.yaml`.
+
+Verify before building with the host's mapped path, or `local/node-age.txt`
+when the host is unmapped:
 
 ```shell
-SOPS_AGE_KEY_FILE=local/node-age.txt sops -d secrets/example-host.yaml
+SOPS_AGE_KEY_FILE=local/keys/example-host.agekey sops -d secrets/example-host.yaml
 nix eval .#nixosConfigurations.example-host.config.sops.age.keyFile --raw
 nix eval .#nixosConfigurations.example-host.config.sops.age.sshKeyPaths --json
 ```
@@ -418,8 +429,9 @@ Before building:
 - `disko.devices.disk.main.device` matches the target whole disk.
 - `imageSize` is large enough for the system closure.
 - `my.secrets.sopsAgeKey.enable = true` for first-boot secrets.
-- `local/node-age.txt` exists in the private inventory.
-- Host secrets decrypt with `SOPS_AGE_KEY_FILE=local/node-age.txt`.
+- The host's node age key exists at `paths.node_age_keys.<host>`, or at
+  `local/node-age.txt` for an unmapped host.
+- Host secrets decrypt with the host's node age key.
 - `my.server.diskExpansion.enable = true` when small images should use the
   whole target disk after first boot.
 - The image derivation evaluates:

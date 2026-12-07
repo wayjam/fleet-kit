@@ -2,6 +2,12 @@
 ssh_config = "local/ssh-config"
 remote_root = "/root"
 secret_key_dir = "local/keys"
+node_age_key = "local/node-age.txt"
+
+# Optional per-host node age identities, relative to the inventory root.
+# Hosts not listed here keep using node_age_key during migration.
+# [paths.node_age_keys]
+# example-host = "local/node-age/example-host.txt"
 
 [builder]
 default = ""

@@ -21,6 +21,7 @@ DEFAULT_CONFIG = {
         "remote_root": "/root",
         "secret_key_dir": "local/keys",
         "node_age_key": "local/node-age.txt",
+        "node_age_keys": {},
     },
     "builder": {
         "default": "",
@@ -169,12 +170,13 @@ def run_logged(argv, log_path, *, env=None, cwd=None):
         raise subprocess.CalledProcessError(proc.returncode, argv)
 
 
-def capture(argv, *, env=None, cwd=None):
+def capture(argv, *, env=None, cwd=None, stdin=None):
     """Capture stdout of *argv*; on Ctrl+C, escalate-kill the child group."""
     proc = subprocess.Popen(
         [str(a) for a in argv],
         env=env, cwd=cwd,
         start_new_session=True,
+        stdin=stdin,
         stdout=subprocess.PIPE,
         text=True,
     )

@@ -18,11 +18,11 @@ from builder import (
     fleetkit_input_name,
     nix_ssh_env,
     remote_nix_expr,
-    remote_repo_path,
     scp_args,
     sync_to_builder,
 )
-from common import repo_path, run
+from common import run
+from nix import node_age_identity
 from orchestrator import RunContext, Stage, StageRunner, make_context
 from remote_job import job_remote_dir, make_job_id, start_remote_job, verify_remote_artifact, wait_remote_job
 
@@ -47,15 +47,8 @@ def _stage_remote_build(ctx: RunContext) -> None:
     inventory_name = repos.get("inventory_name", "fleet-inventory")
     remote_root = builder["remote_root"]
     remote_nix = remote_nix_expr(builder)
-    paths = config.get("paths", {})
-    node_age_key = paths.get("node_age_key", "local/node-age.txt")
-    node_age_key_arg = ""
-    if node_age_key and repo_path(node_age_key).exists():
-        node_age_key_arg = (
-            " --post-format-files "
-            + shlex.quote(remote_repo_path(config, node_age_key, builder))
-            + " /etc/sops/age/key.txt"
-        )
+    key_path = node_age_identity(config, host, required=False)
+    node_age_key_arg = ' --post-format-files "$job_input" /etc/sops/age/key.txt' if key_path else ""
 
     out_dir = ctx.data["out_dir"]
     artifact_path = ctx.data["artifact_path"]
@@ -83,7 +76,7 @@ def _stage_remote_build(ctx: RunContext) -> None:
         f"\"$script\" --build-memory {int(builder['memory'])}{node_age_key_arg}"
     )
 
-    start_remote_job(builder, job_id, inner, artifact_path=artifact_path)
+    start_remote_job(builder, job_id, inner, artifact_path=artifact_path, stdin_path=key_path)
 
     status = wait_remote_job(builder, job_id, poll_interval=30)
     if not status.succeeded:

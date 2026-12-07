@@ -18,10 +18,10 @@ import time
 from pathlib import Path
 
 from builder import apply_builder_overrides, builder_config, remote_nix_expr, ssh_args
-from common import capture, die, repo_path
+from common import capture, die
 from deploy import cmd_deploy
 from known_hosts import clear_local_known_host, remote_clear_known_host_script
-from nix import eval_host_json, eval_host_raw, host_deployment, nix_eval_raw
+from nix import eval_host_json, eval_host_raw, host_deployment, nix_eval_raw, node_age_identity
 from orchestrator import RunContext, Stage, StageRunner, is_stage_done, make_context
 from target import (
     normalize_ssh_target,
@@ -796,10 +796,8 @@ def target_looks_deployed(user, host, port, previous_system, args):
     return True
 
 
-def install_node_age_key(user, host, port, config, args):
-    key_path = repo_path(config.get("paths", {}).get("node_age_key", "local/node-age.txt"))
-    if not key_path.exists():
-        die(f"missing node age key: {key_path}")
+def install_node_age_key(user, host, port, config, args, identity_host):
+    key_path = node_age_identity(config, identity_host)
     encoded = base64.b64encode(key_path.read_bytes()).decode()
     script = rf"""
 install -d -m 0700 /etc/sops/age
@@ -912,7 +910,7 @@ def _build_infect_stages(ctx: RunContext) -> list[Stage]:
         record_infect_boot(user, target_host, get_port(), ctx.data["system"], args)
 
     def stage_install_secrets(ctx):
-        install_node_age_key(user, target_host, get_port(), config, args)
+        install_node_age_key(user, target_host, get_port(), config, args, ctx.target)
 
     def stage_reboot(ctx):
         verify_infect_boot(user, target_host, get_port(), get_probe(), ctx.data["system"], args)

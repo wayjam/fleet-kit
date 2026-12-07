@@ -99,3 +99,72 @@ class InstallAccessTests(unittest.TestCase):
             call(self.ctx, endpoint="installer", phases="reboot", extra_files=False),
         ])
         self.assertEqual(wait.call_args_list, [call(self.ctx, previous_boot_id="installer-boot")] * 2)
+
+
+class NodeAgeIdentityTests(unittest.TestCase):
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.root = Path(workspace.name)
+
+    def write_key(self, name, value):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(value)
+        return path
+
+    def extra_key(self, config, host, *, expect_failure=False):
+        args = SimpleNamespace(
+            build_on="auto", kexec_syscall=None, copy_host_keys=False, print_build_logs=False,
+        )
+        ctx = SimpleNamespace(
+            config=config,
+            target=host,
+            data={
+                "user": "root",
+                "host": "203.0.113.40",
+                "port": 22,
+                "post_kexec_ssh_port": 22,
+                "final_ssh_port": 2234,
+                "system": "x86_64-linux",
+                "current_stage": "install",
+            },
+            args=args,
+            log_dir=self.root,
+        )
+        captured = {}
+
+        def run_logged(cmd, log_path):
+            extra = Path(cmd[cmd.index("--extra-files") + 1])
+            captured["key"] = (extra / "etc/sops/age/key.txt").read_text()
+
+        with patch.object(install, "run_logged", run_logged):
+            if expect_failure:
+                with self.assertRaises(SystemExit):
+                    install._run_nixos_anywhere(ctx, endpoint="installer", phases="install", extra_files=True)
+                self.assertNotIn("key", captured)
+                return None
+            install._run_nixos_anywhere(ctx, endpoint="installer", phases="install", extra_files=True)
+        return captured["key"]
+
+    def test_mapped_host_installs_its_own_node_identity(self):
+        mapped = self.write_key("node-age/example-host.txt", "host-key\n")
+        shared = self.write_key("node-age.txt", "shared-key\n")
+        config = {"paths": {
+            "node_age_key": str(shared),
+            "node_age_keys": {"example-host": str(mapped)},
+        }}
+        self.assertEqual(self.extra_key(config, "example-host"), "host-key\n")
+
+    def test_unmapped_host_keeps_using_the_shared_node_identity(self):
+        shared = self.write_key("node-age.txt", "shared-key\n")
+        config = {"paths": {"node_age_key": str(shared)}}
+        self.assertEqual(self.extra_key(config, "example-host"), "shared-key\n")
+
+    def test_missing_mapped_identity_fails_instead_of_using_the_shared_key(self):
+        shared = self.write_key("node-age.txt", "shared-key\n")
+        config = {"paths": {
+            "node_age_key": str(shared),
+            "node_age_keys": {"example-host": str(self.root / "node-age/example-host.txt")},
+        }}
+        self.extra_key(config, "example-host", expect_failure=True)

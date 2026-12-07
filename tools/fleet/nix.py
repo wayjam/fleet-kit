@@ -40,13 +40,40 @@ def nix_eval_raw(attr):
     raise TypeError(f"expected a scalar Nix value for {attr}, got {type(value).__name__}")
 
 
+def node_age_identity(config, host, *, required=True):
+    """Resolve the node age identity for *host*.
+
+    A host mapped in ``paths.node_age_keys`` always uses its own identity, and
+    a missing mapped file is an error. Unmapped hosts keep using the shared
+    ``paths.node_age_key`` while inventories migrate.
+    """
+    paths = config.get("paths", {})
+    mapped = paths.get("node_age_keys", {})
+    if not isinstance(mapped, dict):
+        die("paths.node_age_keys must be a host-to-path table")
+    if host in mapped:
+        value = mapped[host]
+        if not isinstance(value, str) or not value.strip():
+            die(f"paths.node_age_keys.{host} must be a non-empty path")
+        path = repo_path(value)
+        if not path.is_file():
+            die(f"missing node age key for {host}: {path}")
+        return path
+    path = repo_path(paths.get("node_age_key", "local/node-age.txt"))
+    if path.is_file():
+        return path
+    if required:
+        die(f"missing local node age key: {path}")
+    return None
+
+
 def sops_env(config):
     env = os.environ.copy()
     if not any(env.get(name) for name in ("SOPS_AGE_KEY_FILE", "SOPS_AGE_KEY", "SOPS_AGE_KEY_CMD")):
         paths = config.get("paths", {})
         candidates = [
-            repo_path(paths.get("node_age_key", "local/node-age.txt")),
             repo_path(Path(paths.get("secret_key_dir", "local/keys")) / "admin.agekey"),
+            repo_path(paths.get("node_age_key", "local/node-age.txt")),
         ]
         for key_file in candidates:
             if key_file.exists():

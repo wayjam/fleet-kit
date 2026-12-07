@@ -253,6 +253,20 @@ keys, decrypted values, and credential files outside Git, console transcripts,
 and provider command output. Stage only the encrypted YAML in the private
 inventory.
 
+Node decryption keys are distinct from the operator key. `fleet install` and
+`fleet infect` copy the host's node identity to `/etc/sops/age/key.txt`, and
+`fleet image` injects the same file into the image. Map a host to its own key
+in `fleet.toml`; unmapped hosts keep using `paths.node_age_key`:
+
+```toml
+[paths.node_age_keys]
+jp-proxy-01 = "local/keys/jp-proxy-01.agekey"
+```
+
+A mapped file that is missing is an error; it never falls back to the shared
+key. Management commands prefer `local/keys/admin.agekey` when no
+`SOPS_AGE_KEY_FILE`, `SOPS_AGE_KEY`, or `SOPS_AGE_KEY_CMD` is set.
+
 If a service needs a separate sops file, keep `defaultSopsFile` for most values
 and override only that secret:
 

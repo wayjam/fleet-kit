@@ -14,9 +14,9 @@ import tempfile
 import time
 from pathlib import Path
 
-from common import die, repo_path, run_logged
+from common import die, run_logged
 from known_hosts import clear_local_known_host
-from nix import nix_eval_json, nix_eval_raw, nixos_anywhere_cmd
+from nix import nix_eval_json, nix_eval_raw, node_age_identity, nixos_anywhere_cmd
 from orchestrator import RunContext, Stage, StageRunner, make_context
 from target import SSHProbe, normalize_ssh_target, probe_ssh, target_run
 
@@ -106,13 +106,6 @@ def _host_system(host: str) -> str:
         return nix_eval_raw(f".#nixosConfigurations.{host}.pkgs.stdenv.hostPlatform.system")
     except Exception as exc:
         die(f"could not evaluate host system for {host}: {exc}")
-
-
-def _node_age_key(config) -> Path:
-    path = repo_path(config.get("paths", {}).get("node_age_key", "local/node-age.txt"))
-    if not path.is_file():
-        die(f"missing local node age key: {path}")
-    return path
 
 
 def _host_disk(host: str) -> str:
@@ -207,7 +200,7 @@ def _stage_preflight(ctx: RunContext) -> None:
     print("[fleet] installer and final SSH observations reflect the system currently answering", file=sys.stderr)
     facts = _require_initial_access(ctx, probe)
     system = ctx.data["system"]
-    _node_age_key(ctx.config)
+    node_age_identity(ctx.config, ctx.target)
     contract = _host_config_contract(ctx.target, system)
     _check_builds(ctx)
 
@@ -265,12 +258,13 @@ def _stage_prepare_target(ctx: RunContext) -> None:
     target_run(*_ssh_endpoint(ctx, "initial"), script, timeout=15, command_timeout=900, retries=0)
 
 
-def _install_extra_files(config) -> tempfile.TemporaryDirectory:
+def _install_extra_files(config, host) -> tempfile.TemporaryDirectory:
+    key = node_age_identity(config, host)
     temp = tempfile.TemporaryDirectory(prefix="fleet-install-")
     root = Path(temp.name)
     key_path = root / "etc/sops/age/key.txt"
     key_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    shutil.copyfile(_node_age_key(config), key_path)
+    shutil.copyfile(key, key_path)
     key_path.chmod(0o400)
     root.chmod(0o700)
     return temp
@@ -392,7 +386,7 @@ def _probe_install_retry(ctx: RunContext) -> bool:
 
 def _run_nixos_anywhere(ctx: RunContext, *, endpoint: str, phases: str, extra_files: bool) -> None:
     user, host, port = _ssh_endpoint(ctx, endpoint)
-    temp = _install_extra_files(ctx.config) if extra_files else None
+    temp = _install_extra_files(ctx.config, ctx.target) if extra_files else None
     try:
         cmd = build_nixos_anywhere_command(
             ctx.target,

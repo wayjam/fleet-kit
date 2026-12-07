@@ -21,10 +21,12 @@ reconnect to poll again.
 
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 import time
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Literal
 
 from builder import ssh_args
@@ -32,6 +34,9 @@ from common import capture, die
 
 
 JobState = Literal["running", "succeeded", "failed", "canceled"]
+
+
+_JOB_INPUT_NAME = "stdin"
 
 
 @dataclass
@@ -76,12 +81,31 @@ def make_job_id(command: str, target: str) -> str:
 # ---------------------------------------------------------------------------
 
 
-def _remote_runner_script(job_dir: str, inner_script: str, artifact_path: str | None) -> str:
+def _remote_runner_script(
+    job_dir: str, inner_script: str, artifact_path: str | None, input_size: int | None
+) -> str:
     """Generate the bash wrapper that runs *inner_script* and writes status files.
 
     Uses ``set -euo pipefail`` so pipeline failures are not masked by ``tee``.
     Writes individual files (not JSON) for robustness.
     """
+    receive_input = ""
+    cleanup_input = ""
+    if input_size is not None:
+        receive_input = f"""
+job_input="$job_dir/{_JOB_INPUT_NAME}"
+trap 'rm -f -- "$job_input"' EXIT
+trap 'exit 143' TERM
+(umask 077; cat > "$job_input")
+exec </dev/null
+received=$(wc -c < "$job_input")
+if [ "$received" -ne {input_size} ]; then
+  echo 'fleet: incomplete remote job input' >&2
+  exit 1
+fi
+"""
+        cleanup_input = 'rm -f -- "$job_input"'
+
     artifact_check = ""
     if artifact_path:
         artifact_check = f"""
@@ -93,11 +117,15 @@ fi
 
     return f"""set -euo pipefail
 job_dir={shlex.quote(job_dir)}
-mkdir -p "$job_dir"
-echo $$ > "$job_dir/pid"
-echo $$ > "$job_dir/pgid"
+{receive_input}
 date -u +%FT%TZ > "$job_dir/started-at"
 printf '%s' 'running' > "$job_dir/state"
+echo $$ > "$job_dir/pgid"
+echo $$ > "$job_dir/pid"
+trap '' PIPE
+printf '%s\\n' "$$" || true
+trap - PIPE
+exec >/dev/null 2>&1
 
 set +e
 (
@@ -107,6 +135,7 @@ set +e
 ) > "$job_dir/stdout.log" 2> "$job_dir/stderr.log"
 exit_code=$?
 set -e
+{cleanup_input}
 
 echo "$exit_code" > "$job_dir/exit-code"
 date -u +%FT%TZ > "$job_dir/finished-at"
@@ -128,23 +157,40 @@ exit "$exit_code"
 # ---------------------------------------------------------------------------
 
 
-def start_remote_job(builder: dict, job_id: str, inner_script: str, *, artifact_path: str | None = None) -> str:
+def start_remote_job(
+    builder: dict,
+    job_id: str,
+    inner_script: str,
+    *,
+    artifact_path: str | None = None,
+    stdin_path: Path | None = None,
+) -> str:
     """Launch *inner_script* as a backgrounded job on the builder.
 
     Returns the remote job directory path.  The job runs under ``setsid`` so it
     survives SSH disconnects and can be killed by process group.
+
+    If supplied, stream *stdin_path* into a private job file named by the shell
+    variable ``$job_input``. The runner removes it before publishing its result.
     """
     job_dir = job_remote_dir(builder, job_id)
-    runner = _remote_runner_script(job_dir, inner_script, artifact_path)
-
-    # Launch via setsid (new session = own process group).
-    # The runner writes its own PID to $job_dir/pid; we wait for that file.
-    launch_script = (
-        f"setsid bash -c {shlex.quote(runner)} </dev/null >/dev/null 2>&1 & "
-        f"for i in $(seq 1 10); do [ -f {shlex.quote(job_dir + '/pid')} ] && break; sleep 0.1; done; "
-        f"cat {shlex.quote(job_dir + '/pid')} 2>/dev/null || echo unknown"
-    )
-    pid = capture([*ssh_args(builder), launch_script]).strip()
+    ssh = ssh_args(builder)
+    ssh.insert(-1, "-T")
+    job_path = shlex.quote(job_dir)
+    jobs_root = shlex.quote(job_dir.rsplit("/", 1)[0])
+    with stdin_path.open("rb") if stdin_path is not None else open(os.devnull, "rb") as source:
+        input_size = os.fstat(source.fileno()).st_size if stdin_path is not None else None
+        runner = _remote_runner_script(job_dir, inner_script, artifact_path, input_size)
+        launch_script = (
+            f"mkdir -p {jobs_root} && mkdir -m 700 {job_path} || exit; "
+            # Preserve SSH stdin across the asynchronous launch. The runner
+            # closes its stdout after acknowledging receipt of the input.
+            f"exec 3<&0; pid=$(setsid bash -c {shlex.quote(runner)} <&3 3<&- &); "
+            f'[ -n "$pid" ] || {{ rmdir {job_path}; '
+            'echo "fleet: remote job exited during startup" >&2; exit 1; }; '
+            'printf "%s\\n" "$pid"'
+        )
+        pid = capture([*ssh, launch_script], stdin=source).strip()
     print(f"[fleet] remote job '{job_id}' started on builder (pid={pid})", file=sys.stderr)
     print(f"[fleet] job dir: {job_dir}", file=sys.stderr)
     return job_dir
@@ -335,8 +381,13 @@ def cancel_remote_job(builder: dict, job_id: str, *, force: bool = False) -> boo
             capture([*ssh_args(builder), f"kill -KILL -{pgid_raw} 2>/dev/null || true"])
             time.sleep(1)
 
-    capture([*ssh_args(builder), f"printf '%s' 'canceled' > {shlex.quote(job_dir + '/state')}"])
-    capture([*ssh_args(builder), f"date -u +%FT%TZ > {shlex.quote(job_dir + '/finished-at')}"])
+    job_path = shlex.quote(job_dir)
+    capture([
+        *ssh_args(builder),
+        f"rm -f -- {job_path}/{_JOB_INPUT_NAME} && "
+        f"printf '%s' 'canceled' > {job_path}/state && "
+        f"date -u +%FT%TZ > {job_path}/finished-at",
+    ])
     print(f"[fleet] job '{job_id}' canceled.", file=sys.stderr)
     return True
 
