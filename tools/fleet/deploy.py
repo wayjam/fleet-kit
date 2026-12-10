@@ -7,25 +7,31 @@ Remote-builder deploy is split into stages for resume / retry / interactivity:
   sync → lock → apply
 """
 
+import fcntl
 import json
 import shlex
 import subprocess
 import sys
 from types import SimpleNamespace
+from contextlib import contextmanager
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from uuid import uuid4
 
 from builder import (
     apply_builder_overrides,
     builder_config,
     lock_fleetkit_on_builder,
     remote_nix_expr,
-    remote_shell,
     ssh_args,
     sync_to_builder,
 )
-from common import capture, run
+from common import capture, die, run
 from console import status as format_status
 from nix import colmena_cmd, eval_host_raw, host_deployment, nixos_host_names
 from orchestrator import RunContext, Stage, StageRunner, make_context
+from target import normalize_ssh_target
+from remote_job import poll_remote_job, start_remote_job, wait_remote_job
 
 
 # ---------------------------------------------------------------------------
@@ -43,11 +49,67 @@ def _stage_lock(ctx: RunContext) -> None:
     lock_fleetkit_on_builder(ctx.config, builder)
 
 
-def _remote_colmena_script(config, builder, args):
+def _override_deployment(deployment, endpoint):
+    if not endpoint:
+        return deployment
+    default_user = deployment.get("targetUser") or "root"
+    configured_host = deployment.get("targetHost") or ""
+    if "@" in configured_host:
+        default_user = configured_host.rsplit("@", 1)[0]
+    user, host, port, _ = normalize_ssh_target(
+        endpoint,
+        default_user=default_user,
+        default_port=deployment.get("targetPort") or 22,
+    )
+    return {"targetHost": host, "targetUser": user, "targetPort": port}
+
+
+def _nix_string(value):
+    return json.dumps(value, ensure_ascii=False).replace("${", r"\${")
+
+
+def _hive_override(ctx):
+    deployment = ctx.data.get("ssh_override")
+    if deployment is None:
+        return None
+    node = _nix_string(ctx.data["deploy_target"])
+    fields = " ".join(
+        f"{key} = force {_nix_string(value) if isinstance(value, str) else value};"
+        for key, value in deployment.items()
+    )
+    return (
+        '{ outputs = { self }: let '
+        'flake = builtins.getFlake (builtins.getEnv "FLEET_INVENTORY_PATH"); hive = flake.colmena; '
+        'force = content: { _type = "override"; priority = 50; inherit content; }; '
+        f'in {{ colmena = hive // {{ {node} = {{ imports = [ hive.{node} ]; deployment = {{ {fields} }}; }}; }}; }}; }}'
+    )
+
+
+@contextmanager
+def _local_colmena_command(ctx):
+    command = colmena_cmd()
+    hive = _hive_override(ctx)
+    if hive is None:
+        yield command
+        return
+    with TemporaryDirectory(prefix="fleet-colmena-") as directory:
+        path = Path(directory) / "flake.nix"
+        path.write_text(hive)
+        yield ["env", f"FLEET_INVENTORY_PATH={Path.cwd()}", *command[:-1], str(path)]
+
+
+def _remote_colmena_script(config, builder, args, *, hive=None):
     inventory_name = config.get("repos", {}).get("inventory_name", "fleet-inventory")
     inventory = shlex.quote(f"{builder['remote_root']}/{inventory_name}")
-    command = shlex.join([*colmena_cmd()[1:], *args])
-    return f'cd {inventory}; remote_nix={remote_nix_expr(builder)}; "$remote_nix" {command}'
+    command = colmena_cmd()[1:]
+    prefix = f'cd {inventory}; remote_nix={remote_nix_expr(builder)}; '
+    if hive is None:
+        return prefix + '"$remote_nix" ' + shlex.join([*command, *args])
+    return (
+        prefix + 'tmp=$(mktemp -d); trap \'rm -rf -- "$tmp"\' EXIT; '
+        f"export FLEET_INVENTORY_PATH=\"$PWD\"; printf '%s\\n' {shlex.quote(hive)} > \"$tmp/flake.nix\"; "
+        f'"$remote_nix" {shlex.join(command[:-1])} "$tmp/flake.nix" {shlex.join(args)}'
+    )
 
 
 def _colmena_node(ctx, host):
@@ -61,10 +123,11 @@ def _colmena_node(ctx, host):
     args = ["eval", "-E", expression]
     builder = ctx.data.get("builder")
     if builder:
-        script = _remote_colmena_script(ctx.config, builder, args)
+        script = _remote_colmena_script(ctx.config, builder, args, hive=_hive_override(ctx))
         output = capture([*ssh_args(builder), "set -eu; " + script])
     else:
-        output = capture([*colmena_cmd(), *args])
+        with _local_colmena_command(ctx) as command:
+            output = capture([*command, *args])
     node = json.loads(output)
     if not node["generation"] or node["dbus"] not in {"dbus", "broker"}:
         raise RuntimeError("cannot determine the expected system generation or D-Bus implementation")
@@ -72,37 +135,9 @@ def _colmena_node(ctx, host):
 
 
 def _stage_target_ssh_preflight(ctx: RunContext) -> None:
-    """Verify the builder can reach the current target before building/applying."""
-    host = ctx.data["deploy_target"]
-    deployment = host_deployment(host)
-    target_host = deployment.get("targetHost")
-    if not target_host:
-        raise RuntimeError(f"deployment.targetHost is missing for {host}")
-
-    target_user = str(deployment.get("targetUser", "root"))
-    if "@" in str(target_host):
-        target_user, target_host = str(target_host).rsplit("@", 1)
-    target_port = int(deployment.get("targetPort", 22))
-    target = f"{target_user}@{target_host}"
-    probe = [
-        "ssh",
-        "-o", "BatchMode=yes",
-        "-o", "StrictHostKeyChecking=accept-new",
-        "-o", "ConnectTimeout=10",
-        "-o", "ConnectionAttempts=1",
-        "-p", str(target_port),
-        target,
-        "true",
-    ]
-    command = " ".join(shlex.quote(part) for part in probe)
-    try:
-        remote_shell(ctx.data["builder"], command)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(
-            f"builder '{ctx.data['builder']['name']}' cannot SSH to {target}:{target_port}. "
-            "Authorize the builder's public key in the target's currently active SSH keys, "
-            "then resume with `--resume --from-stage target-preflight`."
-        ) from exc
+    """Verify the builder can reach the target before building/applying."""
+    deployment = ctx.data.get("ssh_override") or host_deployment(ctx.data["deploy_target"])
+    _target_output(ctx, deployment, "true")
 
 
 def _target_probe_command(target_user, target_host, target_port, script):
@@ -147,21 +182,26 @@ def _target_output(ctx, deployment, script):
     target_port = deployment.get("targetPort")
     command = _target_probe_command(target_user, target_host, target_port, script)
     if ctx.data.get("builder"):
+        builder = ctx.data["builder"]
         result = subprocess.run(
-            [*ssh_args(ctx.data["builder"]), " ".join(shlex.quote(part) for part in command)],
+            [*ssh_args(builder), " ".join(shlex.quote(part) for part in command) + " || exit 1"],
             capture_output=True,
             text=True,
         )
+        if result.returncode == 255:
+            raise RuntimeError(f"controller → builder '{builder['name']}' SSH failed: {result.stderr.strip()}")
+        source = f"builder '{builder['name']}'"
     else:
         result = subprocess.run(command, capture_output=True, text=True)
+        source = "controller"
     if result.returncode != 0:
-        raise RuntimeError(result.stderr.strip() or f"target probe exited {result.returncode}")
+        raise RuntimeError(f"{source} → target {target_host} SSH probe failed: {result.stderr.strip() or result.returncode}")
     return result.stdout
 
 
 def _stage_dbus_preflight(ctx, deployment=None):
     host = ctx.data["deploy_target"]
-    deployment = deployment or host_deployment(host)
+    deployment = deployment or ctx.data.get("ssh_override") or host_deployment(host)
     target_impl = eval_host_raw(host, "services.dbus.implementation", "unknown")
     if target_impl not in {"dbus", "broker"}:
         raise RuntimeError(f"cannot determine target D-Bus implementation ({target_impl}); refusing deployment")
@@ -308,28 +348,93 @@ def _post_apply_diagnostic(ctx, cause):
     )
 
 
+def _applying_config(ctx):
+    builder = ctx.data["builder"]
+    return {
+        "builder": [builder.get(key) for key in ("name", "host", "user", "port", "remote_root", "remote_nix")],
+        "inventory": ctx.config.get("repos", {}).get("inventory_name", "fleet-inventory"),
+        "endpoint": ctx.data.get("ssh_override"),
+        "activation": ctx.args.activation,
+    }
+
+
+def _save_apply_job(ctx, job):
+    path = ctx.state_dir / "apply-job.json"
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(job) + "\n")
+    pending.replace(path)
+
+
 def _stage_apply_remote(ctx: RunContext) -> None:
-    if not ctx.data.get("dbus_preflight_ok"):
+    previous = ctx.data.get("apply_job")
+    if previous is None and not ctx.data.get("dbus_preflight_ok"):
         if ctx.data.get("deploy_target"):
             _stage_dbus_preflight(ctx)
         else:
             _stage_dbus_preflight_all(ctx)
     builder = ctx.data["builder"]
-    on_args = ["--on", ctx.data["deploy_target"]] if ctx.data.get("deploy_target") else []
-    activation = getattr(ctx.args, "activation", "switch")
-    goal = "boot" if activation == "boot" else "switch"
-    script = _remote_colmena_script(ctx.config, builder, ["apply", goal, *on_args])
-    try:
-        remote_shell(builder, script)
-    except subprocess.CalledProcessError as exc:
-        raise RuntimeError(_post_apply_diagnostic(ctx, f"exit {exc.returncode}")) from exc
+    job = previous or {"id": f"deploy-{uuid4().hex}", "config": _applying_config(ctx), "state": "pending"}
+    if previous is None:
+        _save_apply_job(ctx, job)
+        on_args = ["--on", ctx.data["deploy_target"]] if ctx.data.get("deploy_target") else []
+        script = _remote_colmena_script(ctx.config, builder, ["apply", ctx.args.activation, *on_args], hive=_hive_override(ctx))
+    job_id = job["id"]
+    ctx.data["job_id"] = job_id
+    if previous is None:
+        start_remote_job(builder, job_id, "set -eu; " + script, resume=True)
+    else:
+        print(f"[fleet] resuming builder job '{job_id}'", file=sys.stderr)
+    result = wait_remote_job(builder, job_id, timeout=getattr(ctx.args, "apply_timeout", 1800), strict=True)
+    if result.state == "lost":
+        raise RuntimeError(f"builder job {job_id} stopped without an exit status; inspect the target and builder logs before applying again")
+    _save_apply_job(ctx, {**job, "state": result.state})
+    if not result.succeeded:
+        if result.exit_code is None:
+            raise RuntimeError(f"builder job {job_id} finished as {result.state} without a Colmena exit status")
+        raise RuntimeError(_post_apply_diagnostic(ctx, f"job {job_id} {result.state}, exit {result.exit_code}"))
+
+
+def _run_builder_deploy(ctx, stages):
+    args = ctx.args
+    from_stage = getattr(args, "from_stage", None)
+    resume = getattr(args, "resume", False) or from_stage is not None
+    restart = getattr(args, "restart", False)
+    stop_after = getattr(args, "stop_after", None)
+    with (ctx.state_dir / "deploy.lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            die(f"another {ctx.command} is already running for {ctx.target}")
+        job_file = ctx.state_dir / "apply-job.json"
+        if job_file.exists():
+            job = json.loads(job_file.read_text())
+            pending = job["state"] == "pending"
+            if pending and restart:
+                if job["config"]["builder"] != _applying_config(ctx)["builder"]:
+                    die(f"inspect job {job['id']} on the original builder before restarting")
+                observed = poll_remote_job(ctx.data["builder"], job["id"], strict=True)
+                if not observed.done or observed.state == "lost":
+                    die(f"previous apply job {job['id']} is {observed.state}; resolve the builder job and target state before restarting")
+            elif pending and not resume:
+                die(f"previous apply job {job['id']} has an unresolved result; use --resume before starting another apply")
+            if resume and not restart and (pending or from_stage in (None, "apply")):
+                if job["config"] != _applying_config(ctx):
+                    die(f"resume requires the original builder, inventory, SSH endpoint and activation for job {job['id']}")
+                ctx.data["apply_job"] = job
+                from_stage = "apply"
+            else:
+                job_file.unlink()
+        StageRunner(ctx).run_pipeline(
+            stages, restart=restart, resume=resume, from_stage=from_stage, stop_after=stop_after,
+        )
 
 
 def _stage_apply_local(ctx: RunContext) -> None:
     on_args = ["--on", ctx.data["deploy_target"]] if ctx.data.get("deploy_target") else []
     goal = "boot" if getattr(ctx.args, "activation", "switch") == "boot" else "switch"
     try:
-        run([*colmena_cmd(), "apply", goal, *on_args])
+        with _local_colmena_command(ctx) as command:
+            run([*command, "apply", goal, *on_args])
     except subprocess.CalledProcessError as exc:
         raise RuntimeError(_post_apply_diagnostic(ctx, f"exit {exc.returncode}")) from exc
 
@@ -339,14 +444,19 @@ def _stage_apply_local(ctx: RunContext) -> None:
 # ---------------------------------------------------------------------------
 
 
-def cmd_deploy(args, config):
+def cmd_deploy(args, config, *, state_dir=None):
     if not hasattr(args, "activation"):
         args.activation = "switch"
     if args.builder:
         builder = apply_builder_overrides(builder_config(config, args.builder), args)
         ctx = make_context("deploy", args.target, args, config)
+        if state_dir is not None:
+            ctx.state_dir = state_dir
+            ctx.state_dir.mkdir(parents=True, exist_ok=True)
         ctx.data["builder"] = builder
         ctx.data["deploy_target"] = args.target
+        if getattr(args, "ssh_target", None):
+            ctx.data["ssh_override"] = _override_deployment(host_deployment(args.target), args.ssh_target)
 
         stages = [
             Stage(name="sync", description="sync worktree to builder", run=_stage_sync, retryable=True),
@@ -364,17 +474,12 @@ def cmd_deploy(args, config):
             ),
             Stage(name="apply", description=f"colmena apply --on {args.target} on builder", run=_stage_apply_remote, retryable=False, destructive=True),
         ]
-        runner = StageRunner(ctx)
-        runner.run_pipeline(
-            stages,
-            restart=getattr(args, "restart", False),
-            resume=getattr(args, "resume", False) or getattr(args, "from_stage", None) is not None,
-            from_stage=getattr(args, "from_stage", None),
-            stop_after=getattr(args, "stop_after", None),
-        )
+        _run_builder_deploy(ctx, stages)
     else:
         ctx = make_context("deploy", args.target, args, config)
         ctx.data["deploy_target"] = args.target
+        if getattr(args, "ssh_target", None):
+            ctx.data["ssh_override"] = _override_deployment(host_deployment(args.target), args.ssh_target)
         _stage_dbus_preflight(ctx)
         _stage_apply_local(ctx)
 
@@ -398,14 +503,7 @@ def cmd_deploy_all(args, config):
             ),
             Stage(name="apply", description="colmena apply (all hosts) on builder", run=_stage_apply_remote, retryable=False, destructive=True),
         ]
-        runner = StageRunner(ctx)
-        runner.run_pipeline(
-            stages,
-            restart=getattr(args, "restart", False),
-            resume=getattr(args, "resume", False) or getattr(args, "from_stage", None) is not None,
-            from_stage=getattr(args, "from_stage", None),
-            stop_after=getattr(args, "stop_after", None),
-        )
+        _run_builder_deploy(ctx, stages)
     else:
         ctx = make_context("deploy-all", "all", args, config)
         ctx.data["deploy_target"] = None
@@ -440,6 +538,13 @@ def cmd_verify(args, config):
         if args.unit
         else ":; "
     )
+    dual_stack = getattr(args, "dual_stack", False)
+    network_probes = (
+        'for family in 4 6; do '
+        'if curl -fSs --noproxy "*" -"$family" --max-time 8 https://cache.nixos.org/nix-cache-info >/dev/null; '
+        'then printf "ipv%s=ok\\n" "$family"; else printf "ipv%s=fail\\n" "$family"; fi; done; '
+        if dual_stack else ""
+    )
     script = (
         "set +e; "
         "printf 'generation='; readlink -f /run/current-system 2>/dev/null || echo unknown; "
@@ -449,16 +554,20 @@ def cmd_verify(args, config):
         "printf 'failed_units='; systemctl --failed --no-legend 2>/dev/null | awk '{print $1}' | paste -sd, -; "
         "if busctl --system list >/dev/null 2>&1; then echo bus=ok; else echo bus=fail; fi; "
         f"{unit_script}"
+        f"{network_probes}"
     )
 
     try:
-        output = _target_output(ctx, node["deployment"], script).strip()
+        deployment = _override_deployment(node["deployment"], getattr(args, "ssh_target", None))
+        output = _target_output(ctx, deployment, script).strip()
     except Exception as exc:
         print(f"fleet verify: target state is UNKNOWN ({exc})", file=sys.stderr)
         raise SystemExit(2) from exc
 
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
     failures = []
+    if dual_stack:
+        failures.extend(f"IPv{family} outbound HTTPS probe failed" for family in (4, 6) if values.get(f"ipv{family}") != "ok")
     generation = values.get("generation", "unknown")
     system_profile = values.get("system_profile", "unknown")
     if generation != system_profile:

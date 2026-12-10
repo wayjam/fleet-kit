@@ -4,12 +4,14 @@ import sys
 
 from builder import apply_builder_overrides, builder_config
 from remote_job import (
+    RemoteJobInvalidIdError,
+    RemoteJobNotFoundError,
+    RemoteJobTransportError,
     cancel_remote_job,
     cleanup_remote_jobs,
     fetch_job_log_tail,
-    job_remote_dir,
     list_remote_jobs_status,
-    poll_remote_job,
+    report_job,
 )
 
 
@@ -44,19 +46,12 @@ def _jobs_list(args, config):
 
 def _jobs_status(args, config):
     builder = _get_builder(args, config)
-    status = poll_remote_job(builder, args.job_id)
-    print(f"job:     {status.job_id}", file=sys.stderr)
-    print(f"state:   {status.state}", file=sys.stderr)
-    print(f"exit:    {status.exit_code}", file=sys.stderr)
-    print(f"started: {status.started_at}", file=sys.stderr)
-    print(f"finished:{status.finished_at or ' (still running)'}", file=sys.stderr)
-    if status.artifact_path:
-        print(f"artifact:{status.artifact_path}", file=sys.stderr)
-        if status.artifact_size is not None:
-            print(f"size:    {status.artifact_size} bytes", file=sys.stderr)
-        if status.artifact_sha256:
-            print(f"sha256:  {status.artifact_sha256}", file=sys.stderr)
-    print(f"dir:     {job_remote_dir(builder, args.job_id)}", file=sys.stderr)
+    try:
+        report_job(builder, args.job_id)
+    except RemoteJobInvalidIdError:
+        raise SystemExit(2)
+    except (RemoteJobNotFoundError, RemoteJobTransportError):
+        raise SystemExit(1)
 
 
 def _jobs_log(args, config):

@@ -74,6 +74,8 @@ def build_parser():
     p = sub.add_parser("deploy")
     p.add_argument("target")
     p.add_argument("--builder", default="")
+    p.add_argument("--ssh-target", help="temporary SSH endpoint: [user@]host[:port] (bracket IPv6 with a port)")
+    p.add_argument("--apply-timeout", type=_nonnegative_int, default=1800, help="seconds to wait for builder apply (0: unlimited)")
     p.add_argument(
         "--activation",
         choices=("switch", "boot"),
@@ -88,6 +90,8 @@ def build_parser():
     p = sub.add_parser("verify", help="read-only post-deployment host verification")
     p.add_argument("host")
     p.add_argument("--builder", default="", help="verify against the already synced inventory on this builder")
+    p.add_argument("--ssh-target", help="temporary SSH endpoint: [user@]host[:port] (bracket IPv6 with a port)")
+    p.add_argument("--dual-stack", action="store_true", help="require outbound HTTPS over both IPv4 and IPv6")
     add_builder_options(p)
     p.add_argument(
         "--unit",
@@ -105,6 +109,7 @@ def build_parser():
     p = sub.add_parser("deploy-all")
     p.add_argument("--builder", default="")
     p.add_argument("--activation", choices=("switch", "boot"), default="switch")
+    p.add_argument("--apply-timeout", type=_nonnegative_int, default=1800, help="seconds to wait for builder apply (0: unlimited)")
     add_builder_options(p)
     add_orchestration_options(p)
     p.set_defaults(func=cmd_deploy_all)
@@ -173,9 +178,11 @@ def build_parser():
     p.add_argument("--yes", action="store_true")
     p.add_argument("--no-reboot", action="store_true")
     p.add_argument("--no-deploy", action="store_true")
+    p.add_argument("--dual-stack", action="store_true", help="require both IPv4 and IPv6 in the post-migration health check")
     p.add_argument("--current-port", type=int)
     p.add_argument("--target-port", type=int)
-    p.add_argument("--timeout", type=int, default=900)
+    p.add_argument("--timeout", type=_nonnegative_int, default=900, help="seconds to wait for a bootstrap command (0: unlimited)")
+    p.add_argument("--boot-timeout", type=_nonnegative_int, help="seconds to wait for SSH after reboot (defaults to --timeout, or 900)")
     p.add_argument("--nix-channel")
     p.add_argument("--infect-backend", choices=("builder", "nixos-infect"), default="builder")
     add_builder_options(p)

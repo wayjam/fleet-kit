@@ -5,6 +5,7 @@ execute scripts / upload files over SSH.
 """
 
 import base64
+import ipaddress
 import shlex
 import subprocess
 import sys
@@ -27,26 +28,32 @@ def normalize_ssh_target(value, default_port=22, default_user="root"):
     default is used.  *raw_port* is the original port string (for error
     messages or special handling).
     """
-    user = default_user
-    host = value
-    port = default_port
+    user, separator, host = value.rpartition("@")
+    if not separator:
+        user = default_user
+    elif not user or "@" in user:
+        die(f"invalid ssh target: {value}")
     raw_port = None
-
-    if ":" in value.rsplit("@", 1)[-1]:
-        # last segment contains a colon → port
-        idx = value.rfind(":")
-        port_str = value[idx + 1:]
-        host = value[:idx]
+    if host.startswith("["):
+        host, end, suffix = host[1:].partition("]")
+        if not end or (suffix and not suffix.startswith(":")):
+            die(f"invalid bracketed SSH target: {value}")
+        if suffix:
+            raw_port = suffix[1:]
+    elif host.count(":") == 1:
+        host, raw_port = host.split(":", 1)
+    if ":" in host:
         try:
-            port = int(port_str)
+            ipaddress.IPv6Address(host)
         except ValueError:
-            die(f"invalid port in ssh target: {port_str}")
-        raw_port = port_str
-
-    if "@" in host:
-        user, host = host.split("@", 1)
-        if not user or not host:
-            die(f"invalid ssh target: {value}")
+            die(f"invalid SSH IPv6 address: {host}")
+    if not host or host.startswith("-") or any(c.isspace() or c in "[]/" for c in host):
+        die(f"invalid ssh target: {value}")
+    port = default_port
+    if raw_port is not None:
+        if not raw_port.isdecimal() or not 1 <= int(raw_port) <= 65535:
+            die(f"invalid port in ssh target: {raw_port}")
+        port = int(raw_port)
 
     return user, host, port, raw_port
 
@@ -60,7 +67,7 @@ def ssh_base(user, host, port, *, timeout=30, options=()):
         *options,
         "-o", "BatchMode=yes",
         "-o", "StrictHostKeyChecking=accept-new",
-        "-o", f"ConnectTimeout={max(1, int(timeout))}",
+        "-o", f"ConnectTimeout={min(20, max(1, int(timeout)))}",
         "-o", "ConnectionAttempts=1",
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=4",

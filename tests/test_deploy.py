@@ -1,6 +1,8 @@
 import subprocess
+import tempfile
 import unittest
 from io import StringIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -16,29 +18,27 @@ class TargetSshPreflightTests(unittest.TestCase):
             }
         )
 
-    @patch.object(deploy, "remote_shell")
-    @patch.object(
-        deploy,
-        "host_deployment",
-        return_value={"targetHost": "203.0.113.20", "targetPort": 2234, "targetUser": "root"},
-    )
-    def test_probes_from_builder_to_configured_target(self, _deployment, remote_shell):
+    @patch.object(deploy, "ssh_args", return_value=["ssh", "builder"])
+    @patch.object(deploy.subprocess, "run", return_value=SimpleNamespace(returncode=0, stdout=""))
+    def test_override_probes_bracketed_ipv6_from_builder(self, run, _ssh_args):
+        self.ctx.data["ssh_override"] = deploy._override_deployment(
+            {"targetUser": "root", "targetPort": 2234}, "operator@[2001:db8::a]:2200",
+        )
         deploy._stage_target_ssh_preflight(self.ctx)
+        command = run.call_args.args[0][-1]
+        self.assertIn("-p 2200", command)
+        self.assertIn("operator@2001:db8::a", command)
+        self.assertTrue(command.endswith("true || exit 1"))
 
-        command = remote_shell.call_args.args[1]
-        self.assertIn("-p 2234", command)
-        self.assertIn("root@203.0.113.20", command)
-        self.assertTrue(command.endswith(" true"))
-
-    @patch.object(
-        deploy,
-        "host_deployment",
-        return_value={"targetHost": "203.0.113.20", "targetPort": 2234, "targetUser": "root"},
-    )
-    @patch.object(deploy, "remote_shell", side_effect=subprocess.CalledProcessError(255, "ssh"))
-    def test_failure_explains_key_authorization_and_resume(self, _remote_shell, _deployment):
-        with self.assertRaisesRegex(RuntimeError, "public key|public-key|public key"):
-            deploy._stage_target_ssh_preflight(self.ctx)
+    @patch.object(deploy, "ssh_args", return_value=["ssh", "builder"])
+    def test_distinguishes_outer_ssh_status_from_inner_target_failure(self, _ssh_args):
+        deployment = {"targetHost": "203.0.113.20"}
+        for code, path in ((255, "controller → builder"), (1, "builder 'default' → target")):
+            with self.subTest(code=code), patch.object(
+                deploy.subprocess, "run", return_value=SimpleNamespace(returncode=code, stderr="Connection timed out"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, path):
+                    deploy._target_output(self.ctx, deployment, "true")
 
 
 class DbusPreflightTests(unittest.TestCase):
@@ -115,9 +115,9 @@ class ApplyGuardTests(unittest.TestCase):
         self.assertFalse(stage.continueable)
         self.assertFalse(stage.skippable)
 
-    @patch.object(deploy, "remote_shell")
+    @patch.object(deploy, "start_remote_job")
     @patch.object(deploy, "_stage_dbus_preflight", side_effect=RuntimeError("D-Bus transition blocked"))
-    def test_resuming_directly_at_apply_cannot_bypass_dbus_preflight(self, _preflight, remote_shell):
+    def test_resuming_directly_at_apply_cannot_bypass_dbus_preflight(self, _preflight, start_job):
         ctx = SimpleNamespace(
             data={
                 "deploy_target": "aws-sg1",
@@ -128,7 +128,25 @@ class ApplyGuardTests(unittest.TestCase):
         )
         with self.assertRaisesRegex(RuntimeError, "D-Bus transition blocked"):
             deploy._stage_apply_remote(ctx)
-        remote_shell.assert_not_called()
+        start_job.assert_not_called()
+
+    def test_detached_apply_reuses_job_after_controller_disconnect(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ctx = SimpleNamespace(
+                data={"deploy_target": "example", "builder": {"name": "default", "remote_root": "/root", "remote_nix": "auto"}, "dbus_preflight_ok": True},
+                config={}, args=SimpleNamespace(activation="switch"), state_dir=Path(directory),
+            )
+            with patch.object(deploy, "start_remote_job") as start, patch.object(
+                deploy, "wait_remote_job", side_effect=[RuntimeError("builder disconnected"), SimpleNamespace(state="succeeded", succeeded=True)],
+            ), patch.object(deploy, "_stage_dbus_preflight") as preflight:
+                with self.assertRaisesRegex(RuntimeError, "builder disconnected"):
+                    deploy._stage_apply_remote(ctx)
+                ctx.data["apply_job"] = deploy.json.loads((ctx.state_dir / "apply-job.json").read_text())
+                ctx.data.pop("dbus_preflight_ok")
+                deploy._stage_apply_remote(ctx)
+                start.assert_called_once()
+                self.assertEqual(ctx.data["job_id"], start.call_args.args[1])
+                preflight.assert_not_called()
 
 
 if __name__ == "__main__":

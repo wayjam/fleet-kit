@@ -10,16 +10,19 @@ resume / interactive failure handling.
 
 import argparse
 import base64
+import hashlib
 import json
+import re
 import shlex
 import subprocess
 import sys
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from builder import apply_builder_overrides, builder_config, remote_nix_expr, ssh_args
 from common import capture, die
-from deploy import cmd_deploy
+from deploy import cmd_deploy, cmd_verify
 from known_hosts import clear_local_known_host, remote_clear_known_host_script
 from nix import eval_host_json, eval_host_raw, host_deployment, nix_eval_raw, node_age_identity
 from orchestrator import RunContext, Stage, StageRunner, is_stage_done, make_context
@@ -52,6 +55,29 @@ MIN_INFECT_FREE_MIB = 2500
 INFECT_HOST_SYSTEMS = {"aarch64": "aarch64-linux", "x86_64": "x86_64-linux"}
 
 
+TARGET_BASE_COMMANDS = (
+    "awk",
+    "base64",
+    "bash",
+    "blkid",
+    "findmnt",
+    "grep",
+    "ip",
+    "lsblk",
+    "mountpoint",
+    "paste",
+    "realpath",
+    "sed",
+    "sha256sum",
+    "tar",
+    "xz",
+)
+TARGET_BACKEND_COMMANDS = {
+    "builder": ("groupadd", "useradd"),
+    "nixos-infect": ("chroot", "mount", "perl", "umount"),
+}
+
+
 def key_identity(key):
     parts = str(key).strip().split()
     if len(parts) < 2:
@@ -69,6 +95,26 @@ def nix_list(values):
 
 def nix_bool(value):
     return "true" if value else "false"
+
+
+def check_node_age_identity(config, host):
+    path = node_age_identity(config, host)
+    secrets = [
+        line.strip()
+        for line in path.read_text().splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    if len(secrets) != 1 or not re.fullmatch(r"AGE-SECRET-KEY-(?:PQ-)?1[A-Z0-9]+", secrets[0]):
+        die(f"node age identity for {host} must contain exactly one age secret key: {path}")
+    return path
+
+
+def infect_grub_devices(host, probe):
+    devices = eval_host_json(host, "boot.loader.grub.devices", [])
+    if not devices:
+        legacy = eval_host_raw(host, "boot.loader.grub.device", "")
+        devices = [legacy or probe.get("disk") or "/dev/sda"]
+    return devices
 
 
 def target_mark_stage(user, host, port, stage, *, timeout=30):
@@ -128,18 +174,39 @@ def identity_mismatch_keys(saved, current, *, compare_port=True):
     return [key for key in keys if str(saved.get(key, "")) != str(current.get(key, ""))]
 
 
-def check_resume_identity(ctx, user, host, port, args, *, compare_port=True):
-    markers = list(ctx.state_dir.glob("*.done")) + list(ctx.state_dir.glob("*.skip"))
-    if not markers:
-        return
+def verify_saved_target_identity(
+    ctx,
+    user,
+    host,
+    port,
+    args,
+    *,
+    compare_port=True,
+    context="since saved infect state",
+    required=True,
+):
     path = identity_path(ctx)
     if not path.exists():
+        if not required:
+            print("[fleet] no saved target identity; skipping root disk identity comparison", file=sys.stderr)
+            return None
         die("existing infect state has no target identity; rerun with --restart after reinstall")
     saved = json.loads(path.read_text())
     current = probe_target_identity(user, host, port, args)
     mismatches = identity_mismatch_keys(saved, current, compare_port=compare_port)
     if mismatches:
-        die(f"target identity changed since saved infect state ({', '.join(mismatches)}); rerun with --restart")
+        die(
+            f"target identity changed {context} ({', '.join(mismatches)}); "
+            "rerun with --restart if the provider OS or disk was reinstalled"
+        )
+    return current
+
+
+def check_resume_identity(ctx, user, host, port, args, *, compare_port=True):
+    markers = list(ctx.state_dir.glob("*.done")) + list(ctx.state_dir.glob("*.skip"))
+    if not markers:
+        return
+    verify_saved_target_identity(ctx, user, host, port, args, compare_port=compare_port)
 
 
 def infect_channel(host, args):
@@ -274,10 +341,7 @@ def render_infect_configs(host, probe, args):
     ]
     has_serial_console = eval_host_json(host, 'systemd.services."serial-getty@ttyAMA0".enable', False)
     root_password = eval_host_json(host, "users.users.root.hashedPassword", None) if has_serial_console else None
-    grub_devices = eval_host_json(host, "boot.loader.grub.devices", [])
-    if not grub_devices:
-        legacy_grub_device = eval_host_raw(host, "boot.loader.grub.device", "")
-        grub_devices = [legacy_grub_device or probe.get("disk") or "/dev/sda"]
+    grub_devices = infect_grub_devices(host, probe)
     mounts = infect_filesystems(probe)
     is_uefi = probe.get("boot_mode") == "uefi"
     esp_mount = probe.get("esp_mount")
@@ -462,6 +526,63 @@ def target_free_mib(user, host, port, args):
         die(f"failed to parse target free space: {output!r}")
 
 
+def target_missing_commands(user, host, port, commands, args):
+    probes = " ".join(shlex.quote(cmd) for cmd in commands)
+    script = (
+        f"for cmd in {probes}; do "
+        'if ! command -v "$cmd" >/dev/null 2>&1; then printf "%s\\n" "$cmd"; fi; '
+        "done"
+    )
+    output = target_run(user, host, port, script, timeout=args.timeout, capture_output=True)
+    return [line.strip() for line in output.splitlines() if line.strip()]
+
+
+def preflight_target_dependencies(user, host, port, backend, args):
+    commands = (*TARGET_BASE_COMMANDS, *TARGET_BACKEND_COMMANDS[backend])
+    missing = target_missing_commands(user, host, port, (*commands, "curl", "wget"), args)
+    download_missing = "curl" in missing and "wget" in missing
+    missing = [cmd for cmd in missing if cmd not in {"curl", "wget"}]
+    if download_missing:
+        missing.append("curl or wget")
+    if missing:
+        die(
+            f"target {user}@{host}:{port} is missing required command(s) for backend {backend!r}: "
+            f"{', '.join(missing)}; install them before running infect"
+        )
+
+
+def preflight_target_grub(host, probe, *, resolve_paths=None):
+    if probe.get("boot_mode") == "uefi":
+        return
+    devices = infect_grub_devices(host, probe)
+    if not devices or any(dev in {"nodev", ""} for dev in devices):
+        die(f"BIOS infect for {host} requires non-empty boot.loader.grub.devices (got {devices!r})")
+    target_disk = probe.get("disk", "")
+    resolved = resolve_paths(devices) if resolve_paths else devices
+    if target_disk and target_disk not in resolved:
+        die(
+            f"configured boot.loader.grub.devices {devices!r} does not match probe parent disk {target_disk!r}"
+        )
+
+
+def preflight_target(user, host, port, probe, config, inventory_host, backend, args):
+    check_node_age_identity(config, inventory_host)
+    preflight_target_dependencies(user, host, port, backend, args)
+    free_mib = target_free_mib(user, host, port, args)
+    if free_mib < MIN_INFECT_FREE_MIB:
+        die(
+            f"target has only {free_mib} MiB free before infect; need at least {MIN_INFECT_FREE_MIB} MiB"
+        )
+    infect_filesystems(probe)
+    def resolve_paths(paths):
+        if paths == [probe.get("disk")]:
+            return paths
+        command = "realpath -e -- " + shlex.join(paths)
+        return target_run(user, host, port, command, timeout=args.timeout, capture_output=True).splitlines()
+
+    preflight_target_grub(inventory_host, probe, resolve_paths=resolve_paths)
+
+
 def pre_clean_target(user, host, port, args):
     script = rf"""
 rm -rf {REMOTE_INFECT_DIR}
@@ -500,9 +621,7 @@ timeout 30 du -xhd1 / 2>/dev/null | sort -h || true
     target_run(user, host, port, script, timeout=args.timeout)
 
 
-def run_infect_probe(user, host, port, args):
-    script = rf"""
-mkdir -p {REMOTE_INFECT_DIR}
+TARGET_PROBE_SCRIPT = r"""
 root_source=$(findmnt -n -o SOURCE / | head -n1)
 root_real=$(realpath "$root_source" 2>/dev/null || printf '%s' "$root_source")
 root_fs=$(findmnt -n -o FSTYPE / | head -n1)
@@ -535,26 +654,33 @@ if [ "$boot_mode" = uefi ]; then
     fi
   done
 fi
-iface=$(ip -4 route show default 2>/dev/null | awk '{{print $5; exit}}')
-if [ -z "$iface" ]; then iface=$(ip route show default 2>/dev/null | awk '{{print $5; exit}}'); fi
-ipv4=$(ip -o -4 addr show scope global dev "$iface" 2>/dev/null | awk '{{print $4}}' | paste -sd '|' -)
-ipv6=$(ip -o -6 addr show scope global dev "$iface" 2>/dev/null | awk '{{print $4}}' | grep -v '^fe80:' | paste -sd '|' - || true)
-gateway4=$(ip -4 route show default 2>/dev/null | awk '{{print $3; exit}}')
-gateway6=$(ip -6 route show default 2>/dev/null | awk '{{print $3; exit}}')
-nameservers=$(awk '/^nameserver / {{print $2}}' /etc/resolv.conf | sed 's/^127\..*/1.1.1.1/; s/^::1$/2606:4700:4700::1111/' | paste -sd '|' -)
-modules=$(lsmod 2>/dev/null | awk 'NR>1 {{print $1}}' | sort | paste -sd '|' -)
-mem_kb=$(awk '/MemTotal/ {{print $2}}' /proc/meminfo)
+iface=$(ip -4 route show default 2>/dev/null | awk '{print $5; exit}')
+if [ -z "$iface" ]; then iface=$(ip route show default 2>/dev/null | awk '{print $5; exit}'); fi
+ipv4=$(ip -o -4 addr show scope global dev "$iface" 2>/dev/null | awk '{print $4}' | paste -sd '|' -)
+ipv6=$(ip -o -6 addr show scope global dev "$iface" 2>/dev/null | awk '{print $4}' | grep -v '^fe80:' | paste -sd '|' - || true)
+gateway4=$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')
+gateway6=$(ip -6 route show default 2>/dev/null | awk '{print $3; exit}')
+nameservers=$(awk '/^nameserver / {print $2}' /etc/resolv.conf | sed 's/^127\..*/1.1.1.1/; s/^::1$/2606:4700:4700::1111/' | paste -sd '|' -)
+modules=$(lsmod 2>/dev/null | awk 'NR>1 {print $1}' | sort | paste -sd '|' -)
+mem_kb=$(awk '/MemTotal/ {print $2}' /proc/meminfo)
 kernel=$(uname -a)
 for key in root_source root_real root_fs root_uuid disk partn boot_mode boot_source boot_fs boot_uuid esp_mount esp_source esp_fs esp_uuid iface ipv4 ipv6 gateway4 gateway6 nameservers modules mem_kb kernel; do
-  eval "value=\${{$key:-}}"
+  eval "value=\${$key:-}"
   printf '%s\t%s\n' "$key" "$value"
 done
 """
-    output = target_run(user, host, port, script, timeout=args.timeout, capture_output=True)
-    probe = parse_probe_output(output)
-    target_upload_text(user, host, port, f"{REMOTE_INFECT_DIR}/probe.json", json.dumps(probe, indent=2) + "\n", timeout=args.timeout)
-    target_mark_stage(user, host, port, "probe", timeout=args.timeout)
-    return probe
+
+
+def collect_target_probe(user, host, port, args):
+    output = target_run(
+        user,
+        host,
+        port,
+        TARGET_PROBE_SCRIPT,
+        timeout=args.timeout,
+        capture_output=True,
+    )
+    return parse_probe_output(output)
 
 
 def remote_probe_json(user, host, port, args):
@@ -605,7 +731,7 @@ perl -0pi -e 's#mktemp /tmp/nixos-infect\.XXXXX\.swp#mktemp {REMOTE_INFECT_DIR}/
 set -euo pipefail
 NIX_CHANNEL={shlex.quote(nix_channel)} NO_REBOOT=1 bash -x ./nixos-infect 2>&1 | tee {REMOTE_INFECT_DIR}/infect.log
 """
-    target_run(user, host, port, script, timeout=args.timeout, retries=0)
+    target_run(user, host, port, script, timeout=args.timeout, command_timeout=args.timeout or None, retries=0)
 
 
 def builder_upload_text(builder, path, text):
@@ -640,7 +766,7 @@ install -d -m 0755 /usr/local/bin
 ln -sf /root/.nix-profile/bin/nix /usr/local/bin/nix
 ln -sf /root/.nix-profile/bin/nix-store /usr/local/bin/nix-store
 """
-    target_run(user, host, port, script, timeout=args.timeout)
+    target_run(user, host, port, script, timeout=args.timeout, command_timeout=args.timeout or None)
 
 
 def authorize_builder_on_target(builder, user, host, port, args):
@@ -703,8 +829,130 @@ if [ -d /sys/firmware/efi ] && mountpoint -q {shlex.quote(esp_mount)}; then
 fi
 /nix/var/nix/profiles/system/bin/switch-to-configuration boot
 """
-    target_run(user, host, port, script, timeout=args.timeout, retries=0)
+    target_run(user, host, port, script, timeout=args.timeout, command_timeout=args.timeout or None, retries=0)
+    confirm_bootstrap_scripted_initrd(user, host, port, system_path, args)
 
+
+def confirm_bootstrap_scripted_initrd(user, host, port, system_path, args):
+    script = rf"""
+system={shlex.quote(system_path)}
+initrd="$system/initrd"
+if [ -L "$initrd" ]; then
+  initrd=$(readlink -f "$initrd" 2>/dev/null || printf '%s' "$initrd")
+fi
+if [ ! -f "$initrd" ]; then
+  echo "missing initrd: $initrd" >&2
+  exit 1
+fi
+
+header=$(head -c 4 "$initrd" 2>/dev/null | od -A n -t x1 | tr -d ' \n')
+decompressor=""
+case "$header" in
+  28b52ffd)
+    if [ -x "$system/sw/bin/zstd" ]; then
+      decompressor="$system/sw/bin/zstd -dc"
+    elif command -v zstd >/dev/null 2>&1; then
+      decompressor="zstd -dc"
+    fi
+    ;;
+  1f8b*)
+    if [ -x "$system/sw/bin/gzip" ]; then
+      decompressor="$system/sw/bin/gzip -dc"
+    elif command -v gzip >/dev/null 2>&1; then
+      decompressor="gzip -dc"
+    fi
+    ;;
+  fd377a58)
+    if [ -x "$system/sw/bin/xz" ]; then
+      decompressor="$system/sw/bin/xz -dc"
+    elif command -v xz >/dev/null 2>&1; then
+      decompressor="xz -dc"
+    fi
+    ;;
+  *)
+    # uncompressed cpio archive
+    decompressor="cat"
+    ;;
+esac
+
+if [ -z "$decompressor" ]; then
+  echo "no decompressor found for initrd (magic $header)" >&2
+  exit 1
+fi
+
+cpio_bin="cpio"
+if [ -x "$system/sw/bin/cpio" ]; then
+  cpio_bin="$system/sw/bin/cpio"
+elif ! command -v cpio >/dev/null 2>&1; then
+  echo "cpio not found on target or in bootstrap system" >&2
+  exit 1
+fi
+
+set -o pipefail
+init_target=$($decompressor < "$initrd" | "$cpio_bin" -itv 2>/dev/null |
+  awk 'NF >= 3 && $(NF-2) ~ /^(\.\/)?init$/ && $(NF-1) == "->" {{ print $NF }}')
+case "$init_target" in
+  /nix/store/*-stage-1-init.sh) ;;
+  *) echo "initrd does not select the scripted stage-1 init" >&2; exit 1 ;;
+esac
+$decompressor < "$initrd" | "$cpio_bin" -i --to-stdout "${{init_target#/}}" 2>/dev/null |
+  grep -F NIXOS_LUSTRATE >/dev/null
+echo scripted
+"""
+    try:
+        output = target_run(user, host, port, script, timeout=args.timeout, capture_output=True).strip()
+    except subprocess.CalledProcessError as exc:
+        die(
+            f"bootstrap system at {system_path} does not use scripted initrd; "
+            "nixos-infect requires scripted initrd (boot.initrd.systemd.enable = false) to process /etc/NIXOS_LUSTRATE"
+        )
+    if output != "scripted":
+        die(
+            f"bootstrap system at {system_path} verification failed: expected scripted initrd containing NIXOS_LUSTRATE"
+        )
+
+
+def verify_grub_default_entry(grub_text, expected_init, grub_env=""):
+    defaults = re.findall(r'^\s*set default=(.+)$', grub_text, re.MULTILINE)
+    default = next((value.strip().strip('\'"') for value in defaults if "${next_entry}" not in value), "0")
+    saved = dict(re.findall(r'^((?:next|saved)_entry)=(.+)$', grub_env, re.MULTILINE))
+    if any("${next_entry}" in value for value in defaults):
+        default = saved.get("next_entry", default)
+    if default == "${saved_entry}":
+        default = saved.get("saved_entry", "")
+
+    entries = []
+    pattern = re.compile(r'''menuentry\s+['"]([^'"]+)['"]''')
+    for match in pattern.finditer(grub_text):
+        title = match.group(1)
+        start = grub_text.find("{", match.end())
+        if start == -1:
+            continue
+        depth = 1
+        i = start + 1
+        while i < len(grub_text) and depth > 0:
+            if grub_text[i] == "{":
+                depth += 1
+            elif grub_text[i] == "}":
+                depth -= 1
+            i += 1
+        body = grub_text[start + 1 : i - 1]
+        entries.append((title, body))
+
+    selected_body = None
+    if default.isdigit():
+        idx = int(default)
+        if 0 <= idx < len(entries):
+            selected_body = entries[idx][1]
+    else:
+        for title, body in entries:
+            if title == default:
+                selected_body = body
+                break
+    if selected_body is None:
+        die(f"cannot resolve GRUB default entry {default!r}; inspect /boot/grub/grub.cfg and grubenv")
+    if expected_init not in selected_body:
+        die(f"default GRUB entry does not boot expected init ({expected_init}): check /boot/grub/grub.cfg")
 
 def record_infect_boot(user, host, port, system, args):
     output = target_run(
@@ -716,25 +964,38 @@ def record_infect_boot(user, host, port, system, args):
     boot = json.loads(boot_spec)["org.nixos.bootspec.v1"]
     if boot["system"] != system or boot["toplevel"] != system_path:
         die(f"invalid infect bootstrap generation: expected {system}, got {boot['system']} at {system_path}")
+    confirm_bootstrap_scripted_initrd(user, host, port, system_path, args)
     target_upload_text(user, host, port, f"{REMOTE_INFECT_DIR}/bootstrap-system", system_path + "\n", timeout=args.timeout)
     target_mark_stage(user, host, port, "run-infect", timeout=args.timeout)
 
-
-def verify_infect_boot(user, host, port, probe, system, args):
+def verify_infect_boot(user, host, port, probe, system, config, inventory_host, args):
+    key_path = check_node_age_identity(config, inventory_host)
+    key_digest = hashlib.sha256(key_path.read_bytes()).hexdigest()
+    expected_system = target_read_text(user, host, port, f"{REMOTE_INFECT_DIR}/bootstrap-system", timeout=args.timeout).strip()
+    confirm_bootstrap_scripted_initrd(user, host, port, expected_system, args)
+    grub_cfg = target_read_text(user, host, port, "/boot/grub/grub.cfg", timeout=args.timeout)
+    grub_env = target_run(
+        user, host, port, 'if test -f /boot/grub/grubenv; then cat /boot/grub/grubenv; fi',
+        timeout=args.timeout, capture_output=True,
+    )
+    verify_grub_default_entry(grub_cfg, f"init={expected_system}/init", grub_env)
     script = [
-        f'expected=$(cat {REMOTE_INFECT_DIR}/bootstrap-system)',
+        f'expected={shlex.quote(expected_system)}',
         'system=$(readlink -f /nix/var/nix/profiles/system)',
         'test "$system" = "$expected"',
         'test -s "$system/boot.json"',
+        'test -x "$system/init"',
         'test -f /etc/NIXOS',
         'test ! -e /old-root',
         'test ! -e /old-root.tmp',
         'test -s /etc/NIXOS_LUSTRATE',
         'test -s /etc/sops/age/key.txt',
+        f'test "$(sha256sum /etc/sops/age/key.txt | awk \'{{print $1}}\')" = {shlex.quote(key_digest)}',
         'for path in etc/nixos etc/sops/age/key.txt etc/fleet/install-method-infect; do grep -qxF "$path" /etc/NIXOS_LUSTRATE; done',
+        'awk \'NF && !/^[[:space:]]*#/ { if ($0 ~ /^[ \t]/) exit 1 }\' /etc/NIXOS_LUSTRATE',
+        r"awk 'NF && !/^[[:space:]]*#/ { if ($0 ~ /^\//) exit 1 }' /etc/NIXOS_LUSTRATE",
     ]
     if probe.get("boot_mode") == "uefi":
-        script.append('grep -qF "init=$system/init" /boot/grub/grub.cfg')
         efi_name = "BOOTAA64.EFI" if system == "aarch64-linux" else "BOOTX64.EFI"
         efi_loader = f"{probe['esp_mount']}/EFI/BOOT/{efi_name}"
         script.append(f"test -s {shlex.quote(efi_loader)}")
@@ -752,16 +1013,43 @@ def verify_infect_boot(user, host, port, probe, system, args):
         die("infect pre-reboot check failed: verify the staged bootstrap generation, boot mounts and lustrate keepers; do not reboot")
 
 
-def verify_infect_migration(user, host, port, args):
-    script = (
-        'test -e /etc/NIXOS && test -L /run/current-system && '
-        'test ! -e /etc/NIXOS_LUSTRATE && test -f /etc/fleet/install-method-infect && '
-        'test -s /etc/sops/age/key.txt'
-    )
+def verify_infect_migration(user, host, port, config, inventory_host, args, *, verify_identity=True, ctx=None, require_old_root=True):
+    key_path = node_age_identity(config, inventory_host)
+    key_digest = hashlib.sha256(key_path.read_bytes()).hexdigest()
+    script = [
+        'test -e /etc/NIXOS',
+        'test -L /run/current-system',
+        'test ! -e /etc/NIXOS_LUSTRATE',
+        'test -f /etc/fleet/install-method-infect',
+        'test -s /etc/sops/age/key.txt',
+        f'test "$(sha256sum /etc/sops/age/key.txt | awk \'{{print $1}}\')" = {shlex.quote(key_digest)}',
+    ]
+    if require_old_root:
+        script.append('test -d /old-root')
     try:
-        target_run(user, host, port, script, timeout=args.timeout, retries=0)
+        target_run(user, host, port, " && ".join(script), timeout=args.timeout, retries=0)
     except subprocess.CalledProcessError:
         die("SSH is up but the infect migration is incomplete; inspect the console before deploying or cleaning up")
+    if verify_identity and ctx is not None:
+        verify_saved_target_identity(ctx, user, host, port, args, compare_port=False, context="after first boot")
+
+
+def verify_target_root_uuid(user, host, port, expected_uuid, args):
+    if not expected_uuid:
+        return
+    script = r"""
+root_source=$(findmnt -n -o SOURCE / | head -n1)
+root_real=$(realpath "$root_source" 2>/dev/null || printf '%s' "$root_source")
+root_uuid=$(blkid -s UUID -o value "$root_real" 2>/dev/null || true)
+printf '%s\n' "$root_uuid"
+"""
+    try:
+        actual_uuid = target_run(user, host, port, script, timeout=args.timeout, capture_output=True).strip()
+    except subprocess.CalledProcessError:
+        die("failed to verify root partition UUID after boot")
+    if actual_uuid != expected_uuid:
+        die(f"root partition UUID changed after boot: expected {expected_uuid}, got {actual_uuid}")
+
 
 def target_current_system(user, host, port, args):
     try:
@@ -797,7 +1085,7 @@ def target_looks_deployed(user, host, port, previous_system, args):
 
 
 def install_node_age_key(user, host, port, config, args, identity_host):
-    key_path = node_age_identity(config, identity_host)
+    key_path = check_node_age_identity(config, identity_host)
     encoded = base64.b64encode(key_path.read_bytes()).decode()
     script = rf"""
 install -d -m 0700 /etc/sops/age
@@ -813,19 +1101,67 @@ grep -qxF etc/fleet/install-method-infect /etc/NIXOS_LUSTRATE || printf '%s\n' e
     target_mark_stage(user, host, port, "install-secrets", timeout=args.timeout)
 
 
-def infect_health_check(user, host, port, args):
-    verify_infect_migration(user, host, port, args)
-    script = (
-        "hostname; readlink -f /run/current-system; findmnt -no SOURCE,FSTYPE /; df -hT /; "
-        "test /run/current-system -ef /nix/var/nix/profiles/system; "
-        "busctl --system list >/dev/null; "
-        "failed=$(systemctl --failed --no-legend --plain); "
-        'if test -n "$failed"; then printf "%s\\n" "$failed" >&2; exit 1; fi; '
-        "systemctl is-active sshd"
+def probe_target_network_families(user, host, port, args):
+    script = r"""
+for family in 4 6; do
+  if curl -fSs --noproxy "*" -"$family" --max-time 8 https://cache.nixos.org/nix-cache-info >/dev/null 2>&1; then
+    printf 'ipv%s=ok\n' "$family"
+  else
+    printf 'ipv%s=fail\n' "$family"
+  fi
+done
+"""
+    try:
+        output = target_run(user, host, port, script, timeout=args.timeout, capture_output=True)
+        return dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    except subprocess.CalledProcessError:
+        return {}
+
+
+def infect_health_check(user, host, port, args, config, *, ctx=None, require_old_root=True):
+    verify_infect_migration(user, host, port, config, args.host, args, verify_identity=True, ctx=ctx, require_old_root=require_old_root)
+    if ctx is not None and "probe" in ctx.data:
+        verify_target_root_uuid(user, host, port, ctx.data["probe"].get("root_uuid", ""), args)
+    if getattr(args, "no_deploy", False):
+        script = (
+            "hostname; readlink -f /run/current-system; findmnt -no SOURCE,FSTYPE /; df -hT /; "
+            "test /run/current-system -ef /nix/var/nix/profiles/system; "
+            "busctl --system list >/dev/null; "
+            "failed=$(systemctl --failed --no-legend --plain); "
+            'if test -n "$failed"; then printf "%s\\n" "$failed" >&2; exit 1; fi; '
+            "systemctl is-active sshd"
+        )
+        target_run(user, host, port, script, timeout=args.timeout)
+        if getattr(args, "dual_stack", False):
+            families = probe_target_network_families(user, host, port, args)
+            for fam in (4, 6):
+                if families.get(f"ipv{fam}") != "ok":
+                    die(f"bootstrap health check: IPv{fam} outbound HTTPS probe failed")
+        return
+
+    units = ["sshd.service"]
+    if eval_host_json(args.host, "my.monitoring.komariAgent.enable", False):
+        units.append("komari-agent.service")
+    if eval_host_json(args.host, "my.proxy.xray.enable", False):
+        units.append("xray.service")
+    builder_name = ctx.data.get("builder", {}).get("name") if ctx else getattr(args, "builder", "")
+    builder = ctx.data.get("builder") if ctx else None
+    verify_args = argparse.Namespace(
+        host=args.host,
+        builder=builder_name,
+        unit=units,
+        strict_generation=True,
+        dual_stack=getattr(args, "dual_stack", False),
+        port=builder.get("port") if builder else getattr(args, "port", None),
+        ssh_key=builder.get("ssh_key") if builder else getattr(args, "ssh_key", None),
+        ssh_config=builder.get("ssh_config") if builder else getattr(args, "ssh_config", None),
+        remote_root=builder.get("remote_root") if builder else getattr(args, "remote_root", None),
+        remote_nix=builder.get("remote_nix") if builder else getattr(args, "remote_nix", None),
+        memory=builder.get("memory") if builder else getattr(args, "memory", None),
+        kvm=getattr(args, "kvm", None),
+        no_kvm=getattr(args, "no_kvm", None),
     )
-    if not args.no_deploy and eval_host_json(args.host, "my.monitoring.komariAgent.enable", False):
-        script += "; systemctl is-active komari-agent.service"
-    target_run(user, host, port, script, timeout=args.timeout)
+    cmd_verify(verify_args, config)
 
 
 # ---------------------------------------------------------------------------
@@ -867,12 +1203,20 @@ def _build_infect_stages(ctx: RunContext) -> list[Stage]:
 
     def stage_pre_clean(ctx):
         require_provider_system()
+        probe = collect_target_probe(user, target_host, get_port(), args)
+        ctx.data["probe"] = probe
+        save_target_identity(ctx, probe, user, target_host, get_port())
+        preflight_target(user, target_host, get_port(), probe, config, args.host, args.infect_backend, args)
         pre_clean_target(user, target_host, get_port(), args)
 
     def stage_probe(ctx):
-        probe = run_infect_probe(user, target_host, get_port(), args)
+        require_provider_system()
+        probe = collect_target_probe(user, target_host, get_port(), args)
         ctx.data["probe"] = probe
         save_target_identity(ctx, probe, user, target_host, get_port())
+        preflight_target(user, target_host, get_port(), probe, config, args.host, args.infect_backend, args)
+        target_upload_text(user, target_host, get_port(), f"{REMOTE_INFECT_DIR}/probe.json", json.dumps(probe, indent=2) + "\n", timeout=args.timeout)
+        target_mark_stage(user, target_host, get_port(), "probe", timeout=args.timeout)
 
     def stage_render_config(ctx):
         configuration, hardware = render_infect_configs(args.host, get_probe(), args)
@@ -913,7 +1257,7 @@ def _build_infect_stages(ctx: RunContext) -> list[Stage]:
         install_node_age_key(user, target_host, get_port(), config, args, ctx.target)
 
     def stage_reboot(ctx):
-        verify_infect_boot(user, target_host, get_port(), get_probe(), ctx.data["system"], args)
+        verify_infect_boot(user, target_host, get_port(), get_probe(), ctx.data["system"], config, args.host, args)
         try:
             target_run(user, target_host, get_port(), "reboot", timeout=8, retries=0)
         except subprocess.CalledProcessError as exc:
@@ -927,27 +1271,21 @@ def _build_infect_stages(ctx: RunContext) -> list[Stage]:
         set_port(target_port)
         clear_local_known_host(target_host, get_port(), force=True)
         clear_builder_known_host(builder, target_host, get_port())
-        wait_ssh_up(user, target_host, get_port(), timeout=int(args.timeout), poll_interval=5)
-        check_resume_identity(ctx, user, target_host, get_port(), args, compare_port=False)
-        verify_infect_migration(user, target_host, get_port(), args)
+        boot_timeout = getattr(args, "boot_timeout", None) or args.timeout or 900
+        wait_ssh_up(user, target_host, get_port(), timeout=boot_timeout, poll_interval=5)
+        verify_infect_migration(user, target_host, get_port(), config, args.host, args, verify_identity=True, ctx=ctx)
+        if "probe" in ctx.data:
+            verify_target_root_uuid(user, target_host, get_port(), ctx.data["probe"].get("root_uuid", ""), args)
 
     def stage_deploy_remote(ctx):
         set_port(target_port)
-        verify_infect_migration(user, target_host, get_port(), args)
-        previous_system = target_current_system(user, target_host, get_port(), args)
+        verify_infect_migration(user, target_host, get_port(), config, args.host, args, verify_identity=True, ctx=ctx)
         clear_builder_known_host(builder, target_host, get_port())
-        resume_argv = ["deploy", args.host, "--builder", builder["name"]]
-        for flag, key in (
-            ("--port", "port"),
-            ("--ssh-key", "ssh_key"),
-            ("--ssh-config", "ssh_config"),
-            ("--remote-root", "remote_root"),
-            ("--remote-nix", "remote_nix"),
-            ("--memory", "memory"),
-        ):
-            value = builder.get(key)
-            if value not in (None, ""):
-                resume_argv.extend([flag, str(value)])
+        marker = ctx.state_dir / "deploy-attempt.done"
+        resume_deploy = marker.exists()
+        if not resume_deploy:
+            marker.write_text(uuid4().hex + "\n")
+        deploy_dir = ctx.state_dir / f"deploy-{marker.read_text().strip()}"
         deploy_args = argparse.Namespace(
             target=args.host,
             builder=builder["name"],
@@ -963,32 +1301,24 @@ def _build_infect_stages(ctx: RunContext) -> list[Stage]:
             interactive=False,
             retry=max(3, getattr(args, "retry", 0)),
             restart=False,
-            resume=False,
+            resume=resume_deploy,
             from_stage=None,
             stop_after=None,
-            resume_argv=resume_argv,
+            resume_argv=list(sys.argv[1:]),
+            resume_stage_override=("--stage", "deploy-remote"),
         )
-        try:
-            cmd_deploy(deploy_args, config)
-        except SystemExit as exc:
-            if target_looks_deployed(user, target_host, get_port(), previous_system, args):
-                return
-            raise RuntimeError(f"deploy failed with exit code {exc.code}") from exc
-        except subprocess.CalledProcessError as exc:
-            if exc.returncode == 255 and target_looks_deployed(user, target_host, get_port(), previous_system, args):
-                return
-            raise
+        cmd_deploy(deploy_args, config, state_dir=deploy_dir)
 
     def stage_post_clean(ctx):
         set_port(target_port)
         if not is_stage_done(ctx, "health-check"):
             die("infect cleanup requires a successful health-check; resume from --stage health-check")
-        infect_health_check(user, target_host, get_port(), args)
+        infect_health_check(user, target_host, get_port(), args, config, ctx=ctx, require_old_root=False)
         post_clean_target(user, target_host, get_port(), args)
 
     def stage_health_check(ctx):
         set_port(target_port)
-        infect_health_check(user, target_host, get_port(), args)
+        infect_health_check(user, target_host, get_port(), args, config, ctx=ctx)
 
     return [
         Stage(name="pre-clean", description="clean old OS caches and verify free space", run=stage_pre_clean, retryable=True),
@@ -1023,6 +1353,8 @@ def cmd_infect(args, config):
                     "infect_backend": args.infect_backend,
                     "nix_channel": nix_channel,
                     "stages": stages,
+                    "preflight": True,
+                    "bootstrap_initrd": "scripted",
                     "remote_state_dir": REMOTE_INFECT_DIR,
                 },
                 indent=2,

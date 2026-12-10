@@ -165,7 +165,13 @@ def resume_hint(ctx: RunContext, stages: list[Stage], failed_stage: str) -> str:
             argv.append(ctx.target)
 
     argv = _remove_option(argv, "--resume", takes_value=False)
-    if hasattr(ctx.args, "from_stage"):
+    argv = _remove_option(argv, "--restart", takes_value=False)
+    resume_stage_override = getattr(ctx.args, "resume_stage_override", None)
+    if resume_stage_override:
+        option, stage = resume_stage_override
+        argv = _remove_option(argv, option)
+        argv.extend(["--resume", option, stage])
+    elif hasattr(ctx.args, "from_stage"):
         argv = _remove_option(argv, "--from-stage")
         argv.extend(["--resume", "--from-stage", failed_stage])
     elif hasattr(ctx.args, "stage"):

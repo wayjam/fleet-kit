@@ -1,134 +1,95 @@
 ---
 name: debug-deploy
 description: >-
-  Debug fleet deploy/sync/lock/apply failures against a remote builder or
-  colmena apply errors. Use when deploy fails, flake lock override mismatches,
-  path fleet-config missing on builder, stale fleet CLI, rsync/tar sync issues.
+  Diagnose Fleet deploy, sync, lock, builder, SSH, and Colmena failures. Use
+  when a public address changes, a deployment stalls or fails during apply,
+  or a NixOS infect migration fails to boot or reach full acceptance.
 ---
 
 # Debug deploy
 
-## When to use
+Work from the private inventory. Record the host, builder, failing stage,
+SSH endpoint, and exact error. Keep console access for changes to networking
+or boot.
 
-- `just deploy` / `fleet deploy` stage sync|lock|apply fails
-- Builder cannot find inputs (`dotfiles` vs `fleetkit`, missing path)
-- Suspect stale `nix run .#fleet` after kit edits
-
-## Prerequisites
-
-- CWD = **private inventory**
-- Note the failing **stage** and **full error snippet**
-
-## Decision tree
-
-### 0. Stale path lock (CLI/modules old)
-
-If kit was edited but private lock was not updated:
-
-```shell
-nix flake update fleetkit
-```
-
-`fleet` also warns when the local path kit tree is newer than `flake.lock`
-(`FLEET_SKIP_STALE_CHECK=1` to silence).
-
-### 1. Inventory / layout
+## Check the builder and the lock
 
 ```shell
 just inventory-doctor
-just doctor
+just doctor builder --builder arm-builder
+just sync --dry-run --builder arm-builder
 ```
 
-Check especially:
+- Check builder SSH, remote Nix, sync transport, and space. Compare the
+  builder's Nix system with the target architecture for a builder-side build.
+- Check `repos.inventory_name` and the sync plan. Path mode syncs the inventory
+  and kit and overrides `fleetkit` to the builder's synced path. Remote mode
+  syncs the inventory and resolves `fleetkit` from its lock.
+- If the CLI or module is stale, update the private pin with
+  `nix flake update fleetkit` and check the lock in the actual builder snapshot
+  after `sync` and `lock`. A local evaluation or a dry-run cannot verify that
+  snapshot. [Builder lock troubleshooting](../../docs/host-troubleshooting.md#the-builder-must-evaluate-the-actual-locked-source)
 
-- `repos.inventory_name` == directory name (`fleet-private`, not old `fleet-inventory`)
-- `repos.public_name` sibling exists when fleetkit is a **path** input
-- flake uses `fleetkit`, not legacy `dotfiles`
+## Recover from a public address change
 
-### 2. Sync plan (no transfer)
+1. Keep a working management address for SSH. Update client-facing service
+   addresses, DNS, and listeners independently.
+2. From the guest, inspect addresses, routes, and policy rules. Temporarily
+   add the new address with the provider's prefix. Check the route and gateway
+   with the new source address and test sourced HTTPS. From the actual
+   builder, prove inbound SSH command execution and separately test service
+   reachability. Persist the new network settings once those checks pass.
+3. Deploy over the verified management address and use it again for strict
+   verification. Pass `--unit` for each required service.
 
 ```shell
-just sync --dry-run --builder default
-# or: nix run .#fleet -- sync --dry-run --builder default
+just deploy example-arm --builder arm-builder --ssh-target 'root@[2001:db8::20]:2234'
+just verify example-arm --builder arm-builder --ssh-target '[2001:db8::20]:2234' \
+  --strict-generation --unit komari-agent.service --dual-stack
 ```
 
-Expect log lines like:
+`[IPv6]:port` inherits the inventory user. `root@[IPv6]:port` explicitly
+selects root. `--dual-stack` tests outbound HTTPS over both families. Test
+inbound SSH separately with an explicit `--ssh-target` for each expected
+family. [Public address change procedure](../../docs/host-troubleshooting.md#public-address-changes-need-a-temporary-management-path)
 
-```text
-fleet sync: fleetkit_mode=path|remote sync_method=rsync|tar repos=[...]
-```
+## Locate a failed or interrupted deployment
 
-| mode | meaning |
-|---|---|
-| `path` | sync inventory **and** kit; lock overrides `fleetkit` to remote path |
-| `remote` | sync inventory only; builder fetches kit from lock |
-
-If the log omits `fleet sync:` and shows only the old `tar` output, refresh the fleetkit lock using step 0.
-
-### 3. Builder health
+- **Controller → builder.** Diagnose the outer SSH connection, then inspect
+  sync, lock, or job errors on the builder.
+- **Builder → target.** From the builder, test the exact user, address, and
+  port. Check routing, firewall, and whether the running system authorizes the
+  builder's key. Resume at `target-preflight` after repairing that hop.
+- **Apply or runtime.** Record the builder job ID. `--apply-timeout` limits the
+  controller's wait. The job can continue after a timeout or disconnect. Query
+  it and resume the existing job with the original deployment arguments and
+  `--resume`. Inspect generation, D-Bus, and failed units before a retry.
 
 ```shell
-just doctor builder --builder default
+nix run .#fleet -- jobs status JOB_ID --builder arm-builder
+just jobs log JOB_ID --builder arm-builder --lines 100
 ```
 
-Check SSH, remote Nix, rsync and disk space. Inspect `uname -m` and `nix eval --impure --expr builtins.currentSystem` on the chosen builder. Use `aarch64-linux` for an ARM infect bootstrap build and `x86_64-linux` for x86. See [architecture troubleshooting](../../docs/host-troubleshooting.md#host-and-builder-architectures-differ).
+For a confirmed D-Bus implementation change, use `--activation boot`, confirm
+console access, reboot deliberately, and verify the running generation.
+[SSH and job diagnosis](../../docs/host-troubleshooting.md#deployment-failures-span-two-ssh-hops)
+· [Activation troubleshooting](../../docs/host-troubleshooting.md#activation-returns-an-error-after-the-new-generation-is-active)
 
-### 4. Classic error signatures
+## Gate an infect migration
 
-| Error | Likely cause | Fix |
-|---|---|---|
-| `override-input fleetkit` does not match any input | Remote tree is **old inventory** (`dotfiles` only) or wrong `inventory_name` | Fix `fleet.toml` `inventory_name`; re-sync |
-| `path '//Users/.../fleet-config' does not exist` | Builder evaluating host path to laptop absolute path | Ensure synced inventory uses `fleetkit` + override/path on builder |
-| Stage sync SSH 255 | Network/SSH | Retry; check `fleet.toml` builder host/port/key |
-| Module option missing after kit change | Stale lock | `nix flake update fleetkit` |
-
-### Install lost SSH after a boot or reboot
-
-Confirm the stage's SSH endpoint and test command execution. A provider's root key may authenticate and still run a forced command. For fresh install, a provider login with noninteractive root `sudo` can serve for preparation and kexec. Follow the serial output to distinguish UEFI, initrd, and installed SSH failures before retrying a destructive stage. See [serial diagnosis and OCI recovery](../../docs/host-troubleshooting.md#diagnose-a-boot-failure-from-serial).
-
-### D-Bus reload failure or NixOS 26.05 implementation change
-
-NixOS 26.05 defaults to `dbus-broker`. Its inhibitor key may be absent from a
-running 25.05 generation, so the first 26.05 switch can pass the inhibitor check
-without comparing the old implementation. Fleet checks the live D-Bus process
-before `apply` and blocks an online implementation transition.
-
-For an intentional implementation transition, use a boot-only activation; it
-does not reboot the host:
-
-```shell
-just deploy <host> --builder default --activation boot
-# Reboot manually via the known-good console/access path.
-just verify <host> --builder default --strict-generation
-```
-
-Add `--unit <unit>` for each service the host must run, for example
-`--unit komari-agent.service --unit xray.service` on a proxy. The verify command
-evaluates the Colmena node from the builder's existing inventory and probes the
-host over the same SSH path as deploy. Confirm the builder snapshot still
-matches the deployment you want to verify.
-
-Use the automatic probe to decide what to do after an `apply` failure.
-
-- Target generation active and D-Bus process differs from the target. Schedule a controlled reboot, then run verification.
-- Target generation absent. Inspect the activation failure before planning a reboot.
-- SSH or probe unavailable. Treat runtime state as unknown and recover observability first.
-
-When `dbus-preflight` reports a mismatch, abort the attempt and rerun with the
-explicit `--activation boot` workflow above.
-
-Details: [docs/host-troubleshooting.md](../../docs/host-troubleshooting.md)
-
-### 5. Config diff (optional)
-
-```shell
-just diff <host>
-```
-
-Runs `colmena apply dry-activate` (no switch). Needs eval/SSH depending on host settings.
-
-## Verify
-
-- [ ] `just sync --dry-run` shows expected mode + repos
-- [ ] `just doctor` has no FAIL
-- [ ] The deployment completed, and `just verify <host> --builder <name> --strict-generation` confirms the running generation and required services.
+- Before any changes, verify console login, builder architecture, provider SSH,
+  target disk, root UUID, and node age identity. Check firmware using
+  `/sys/firmware/efi`; verify actual root, `/boot`, and ESP mounts with
+  `findmnt` and UUIDs with `blkid`.
+- Use `just infect ... --dry-run` through the private inventory's locked Fleet
+  and confirm `"preflight": true` and `"bootstrap_initrd": "scripted"`.
+- Require the pre-reboot gate to pass on the built bootstrap closure, scripted
+  initrd, bootloader entry, filesystem mounts, and lustrate keepers, including
+  the node age key. Repair a failed gate before rebooting.
+- After reboot, verify bootstrap SSH, root UUID, completed lustrate, and the
+  surviving key before full deployment. If SSH is down, test both configured
+  families from the builder and use serial output to locate the failing layer.
+- Before cleanup, verify the full generation against the same Colmena snapshot
+  on the deployment builder. Check required role units, secret availability,
+  inbound SSH, and IPv4 and IPv6 egress where both families are required.
+  [Infect flow](../../docs/infect-host-flow.md) · [Serial boot diagnosis](../../docs/host-troubleshooting.md#diagnose-a-boot-failure-from-serial)

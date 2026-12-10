@@ -69,15 +69,259 @@ Rule of thumb:
 - If an error path contains `/nix/store/...-source/...`, verify which flake
   snapshot is being evaluated.
 
+## Public Address Changes Need a Temporary Management Path
+
+| Role | Where it lives | What depends on it |
+|---|---|---|
+| Management | `deployment.targetHost` / `targetPort` / `targetUser`, or a one-off `--ssh-target` | Deploy preflight, Colmena apply, verify probes |
+| Service | Inbound listeners, DNS records, certificates, client profiles | Clients and upstream services |
+
+Track the SSH management endpoint and client-facing service addresses
+independently during a provider address change.
+
+The old IPv4 address can fail `target-preflight` before Colmena applies the
+new configuration. Use a management endpoint the selected builder can reach,
+such as an existing IPv6 address. Keep the console available throughout.
+
+1. From the builder, open the known-good SSH path and inspect the guest's
+   addresses, routes, and policy rules.
+
+   ```shell
+   ssh -6 -p 2234 root@2001:db8::20 'ip -br addr; ip -4 route; ip -6 route; ip -4 rule; ip -6 rule'
+   ```
+
+2. On the guest, add the new IPv4 address temporarily. Use the provider's
+   interface, address, prefix, and gateway. Confirm the route selects the
+   expected gateway and interface. If a route is missing, add the
+   provider-required route for the new source while preserving the management
+   route. Test HTTPS bound to the new address.
+
+   ```shell
+   ip -4 addr add 203.0.113.20/24 dev ens3
+   ip -4 route get 192.0.2.10 from 203.0.113.20
+   curl -4 --noproxy '*' --interface 203.0.113.20 -fsS -o /dev/null https://example.com/
+   ```
+
+   For an IPv6 change, use `ip -6` and `curl -6` with the new IPv6 source.
+   Check any provider forwarding, source-address restrictions, or firewall
+   rules that apply to the new address.
+
+3. From the deployment builder, prove inbound SSH command execution on both
+   expected paths. Check service listeners and ports from a client network.
+
+   ```shell
+   ssh -4 -p 2234 root@203.0.113.20 'id -u'
+   ssh -6 -p 2234 root@2001:db8::20 'id -u'
+   ```
+
+4. Persist the new network settings in the host configuration and apply them
+   over the verified IPv6 management path. Use the same override for strict
+   generation verification. Repeat incoming and outgoing checks after
+   activation, then switch client DNS or remove the temporary address if the
+   persistent configuration has replaced it.
+
+   ```shell
+   just deploy example-arm --builder arm-builder \
+     --ssh-target 'root@[2001:db8::20]:2234'
+   just verify example-arm --builder arm-builder --strict-generation \
+     --ssh-target 'root@[2001:db8::20]:2234' --dual-stack
+   ```
+
+   In Fleet, `[IPv6]:port` inherits the inventory user and
+   `root@[IPv6]:port` specifies root. The override applies to the selected
+   host for that invocation. System networking and client-facing settings
+   come from the deployed configuration.
+
+## Deployment Failures Span Two SSH Hops
+
+`fleet deploy <host> --builder <name>` uses two different SSH links. An error
+from one hop is often reported as if it came from the other:
+
+| Hop | Failing stage | Typical evidence | First check |
+|---|---|---|---|
+| controller → builder | sync, lock | SSH 255, rsync/tar failure, remote Nix missing, disk full | `just doctor builder --builder <name>` |
+| builder → target | target-preflight, apply | builder cannot log in to `deployment.targetHost`, or Colmena cannot connect | reproduce the SSH command from the builder |
+| target runtime | after `apply` returns | generation active, but a unit, D-Bus, or service failed | generation, `systemctl --failed`, required units |
+
+Reproduce the builder-to-target link explicitly:
+
+```shell
+ssh -p 2234 root@203.0.113.20 'id -u'
+ssh -6 -p 2234 root@2001:db8::20 'id -u'
+```
+
+Use the failing hop to interpret the error. An outer SSH timeout calls for
+builder diagnostics. On the target hop, check the endpoint, network path,
+and key authorization, then confirm the login executes the requested command.
+
+Connection timeouts, remote command execution, and reboot waits are separate
+measurements. A remote-builder `apply` runs as a builder job; the deploy
+command prints its job id and remote directory. `--apply-timeout` (default
+1800 seconds, `0` for unlimited) bounds only the controller's wait; on timeout
+the builder job keeps running. Query it and resume rather than starting
+another apply:
+
+```shell
+just jobs list --builder arm-builder
+nix run .#fleet -- jobs status JOB_ID --builder arm-builder
+just jobs log JOB_ID --builder arm-builder --lines 100
+```
+
+Resume with `--resume` and the same builder, SSH override, and activation goal.
+An interrupted job may already have activated the generation. Inspect the job
+result and run `just verify` before deciding whether to apply again. Use
+`--resume --from-stage target-preflight` after repairing a preflight failure.
+
+## The Builder Must Evaluate the Actual Locked Source
+
+`nix flake update fleetkit` updates the private inventory's lock, and the fleet
+stale-path warning compares the local kit tree with that local lock. Neither
+proves which source the builder used.
+
+Deploy runs the `lock` stage on the builder:
+
+- With `fleetkit_mode=path`, it overrides `fleetkit` to the synced kit path.
+- With `fleetkit_mode=remote`, it fetches `fleetkit` from the builder's lock.
+
+Inspect the resolved input in the builder inventory directory after `lock`.
+Use the SSH endpoint, remote root, and Nix executable configured for that
+builder. This example assumes a matching `arm-builder` SSH alias:
+
+```shell
+just doctor builder --builder arm-builder
+ssh arm-builder 'cd /root/fleet-private && nix flake metadata --json' \
+  | jq '.locks | .nodes[.nodes[.root].inputs.fleetkit].locked'
+ssh arm-builder 'uname -m; nix eval --impure --expr builtins.currentSystem'
+```
+
+Compare `path` and `narHash` for a path input or `rev` for a Git input with the
+intended source. Refresh the private inventory's pin,
+rerun the sync, and repeat `lock` if the builder used an old source.
+
+Pass the configured builder name from `[builders]` or a builder SSH address
+with a separate `--port`. Before a builder-side build, compare the selected
+builder's Nix system with the target architecture.
+
+## Boot Mode, ESP, and UUIDs Must Match the Installed Disk
+
+Do not infer firmware mode from the presence of an EFI System Partition. A
+disk can contain an ESP while the machine boots in BIOS mode, and a UEFI guest
+can have an ESP that is not mounted where the bootloader expects it.
+
+Determine the facts on the target or rescue system:
+
+```shell
+test -d /sys/firmware/efi && echo uefi || echo bios
+findmnt -no SOURCE,FSTYPE /
+findmnt -no SOURCE,FSTYPE --mountpoint /boot
+findmnt -no SOURCE,FSTYPE --mountpoint /boot/efi
+blkid -s UUID -o value "$(findmnt -no SOURCE /)"
+lsblk -f
+```
+
+Declare root and any separate boot filesystem by UUID, and mount the ESP at
+the path the bootloader uses. Confirm the GRUB target disk and the expected
+EFI loader (`BOOTAA64.EFI` on ARM, `BOOTX64.EFI` on x86 when using the
+removable path). A systemd userspace reboot does not exercise firmware; use a
+firmware reboot before treating an EFI change as verified.
+
+For a migration, compare the recorded probe identity with the current disk.
+A changed `root_uuid`, `boot_uuid`, `esp_uuid`, or `boot_mode` invalidates the
+old migration plan. Re-probe instead of forcing the old generation. If the ESP
+is empty or `/boot` is not mounted, fix the boot artifacts before any reboot.
+
+See [serial boot diagnosis](#diagnose-a-boot-failure-from-serial).
+
+## Roles and Secrets Must Match the Host
+
+Deployment metadata selects roles and services through host modules and tags.
+Before accepting a deployment, check the units those roles require, not only
+that `sshd` is up. For a proxy, for example, the monitoring agent and the
+proxy unit must be active:
+
+```shell
+just verify example-arm --builder arm-builder --strict-generation \
+  --unit komari-agent.service --unit xray.service
+```
+
+The node age identity is host-specific. Confirm that `secrets/<host>.yaml` is
+tracked, its `.sops.yaml` recipient includes that host's public key, and the
+private identity exists locally before deploying. `infect` installs it at
+`/etc/sops/age/key.txt`, adds it to the lustrate keeper list, and checks that it
+survives the first boot. A shared operator/admin key is not a substitute for
+the node key.
+
+Audit declarations against encrypted files:
+
+```shell
+nix run .#fleet -- secrets audit --host example-arm
+nix run .#fleet -- sops rekey --host example-arm
+```
+
+`rekey` must run after a recipient change, and the encrypted file must be
+staged for flake evaluation. Never print a decrypted value into logs, shell
+history, serial output, or a diagnostic transcript. If a rescue login needs a
+temporary password, enter it through a channel that does not echo.
+
+## Pre-Reboot Gate Is Mandatory
+
+`infect` checks the actual staged bootstrap closure before reboot. Inspect
+the boot profile and bootspec, scripted initrd, GRUB entry, boot mounts and
+UUIDs, and lustrate keeper list. On UEFI, also check the EFI loader on the
+mounted ESP. The keeper list must include the node age key and install marker.
+
+If the gate fails, do not manually reboot and do not rerun the destructive
+stage blindly. Inspect the staged closure and boot artifacts:
+
+```shell
+ssh -p 2222 root@203.0.113.20 'system=$(readlink -f /nix/var/nix/profiles/system); cat "$system/boot.json" /etc/NIXOS_LUSTRATE'
+ssh -p 2222 root@203.0.113.20 'findmnt -no SOURCE,FSTYPE /; findmnt -no SOURCE,FSTYPE --mountpoint /boot; head -40 /boot/grub/grub.cfg'
+```
+
+Repair the generated configuration or boot layout, rerun the affected stage,
+and let the gate pass. A failed gate is evidence that the host would not come
+back on the expected generation or with access to its secrets.
+
+## Accept a Migration Through the Deployment Colmena Entrypoint
+
+The bootstrap closure and the full host configuration are different systems.
+Accept them separately:
+
+| Product | Proof before moving on |
+|---|---|
+| Bootstrap | Pre-reboot gate, then `wait-ssh` confirms the root UUID, NixOS migration markers, and node key |
+| Full | full deploy from the builder, then verification through the **same Colmena entrypoint and builder snapshot** |
+
+Use `--builder <name>` to evaluate the same Colmena snapshot used during
+deployment. A local `nixosConfigurations.<host>` evaluation can yield a
+different closure.
+
+```shell
+just verify example-arm --builder arm-builder --strict-generation \
+  --ssh-target 'root@[2001:db8::20]:2234' \
+  --unit komari-agent.service --dual-stack
+```
+
+`--dual-stack` checks outbound HTTPS from the host over IPv4 and IPv6. Run
+`just verify` with each expected family's explicit `--ssh-target` to test
+inbound SSH. Pause infect with `--stop-after health-check` for this acceptance
+pass, then resume at `post-clean`.
+
 ## Builder Can Reach the Target Only After Its Key Is Installed
 
-`fleet deploy <host> --builder <name>` now checks SSH from the builder to the
+`fleet deploy <host> --builder <name>` checks SSH from the builder to the
 target before starting Colmena. This matters on the first deployment from an
 older system generation: the new NixOS configuration may authorize the builder
 key, while the currently running generation still does not. Add the builder's
 public key through the current access path (or use a controlled temporary
 bootstrap), then resume at `target-preflight`; do not rebuild the closure just
 to discover that SSH authorization is missing.
+
+If deploy uses a one-off `--ssh-target`, test that exact endpoint from the
+builder, including the same user, bracketed IPv6 address, and port. A wrong
+port or a stale address looks like missing authorization. Use the same value
+for the deployment and for `just verify`; the override does not change the
+inventory.
 
 ## Activation Returns an Error After the New Generation Is Active
 
@@ -102,9 +346,12 @@ probes the running D-Bus process before online activation. If it differs from
 the target, use a boot-only activation and reboot manually:
 
 ```shell
-just deploy <host> --builder default --activation boot
+just deploy <host> --builder default --activation boot \
+  --ssh-target 'root@[2001:db8::20]:2234'
 # Reboot the host through the already-confirmed access path.
-just verify <host> --builder default --strict-generation --unit komari-agent.service
+just verify <host> --builder default --strict-generation \
+  --ssh-target 'root@[2001:db8::20]:2234' \
+  --unit komari-agent.service --dual-stack
 ```
 
 `--activation boot` sets the next-boot generation and leaves the reboot to the
@@ -113,9 +360,12 @@ target generation became active before retrying. `just verify` checks the
 running generation, boot profile, D-Bus, failed systemd units, and any
 explicitly requested units. `--builder` evaluates the Colmena output from the
 builder's existing snapshot and probes from that builder. Use the snapshot
-from the deployment you are verifying. By default, a healthy runtime with
+from the deployment you are verifying, and use the same `--ssh-target` as the
+deployment if one was supplied. By default, a healthy runtime with
 configuration drift reports a warning. `--strict-generation` fails on a
-generation mismatch. If evaluation or SSH fails, recover observability first.
+generation mismatch. `--dual-stack` requires outbound HTTPS over both IPv4 and
+IPv6 (egress only); inbound SSH per family needs its own explicit
+`--ssh-target`. If evaluation or SSH fails, recover observability first.
 
 ## Host File References an Untracked Secret
 
@@ -641,12 +891,27 @@ kexec installer reports `VARIANT_ID=installer` in `/etc/os-release`.
 
 ```shell
 ssh -p 2234 root@203.0.113.20 'nixos-version; readlink -f /run/current-system'
+ssh -6 -p 2234 root@2001:db8::20 'id -u'
 ```
 
 Check that `deployment.targetPort` matches `my.server.ssh.port` for direct
 SSH, and check the guest firewall, OCI network rules, authorized keys, and
 any provider NAT mappings. For a builder-based deployment, test access from
-the builder as well as the controller.
+the builder as well as the controller. Test IPv4 and IPv6 separately; one
+family can work while the other has no route, a wrong source address, or no
+inbound rule.
+
+If deploy used a one-off `--ssh-target`, verify with the same endpoint. With
+`--dual-stack`, verify requires outbound HTTPS over both IPv4 and IPv6; this is
+egress only. Test inbound SSH for each family by running verify with that
+family's explicit `--ssh-target`. A family without a route or usable source
+address fails the egress check.
+
+```shell
+just verify example-arm --builder arm-builder --strict-generation \
+  --ssh-target 'root@[2001:db8::20]:2234' \
+  --unit komari-agent.service --dual-stack
+```
 
 Inspect declared ports:
 

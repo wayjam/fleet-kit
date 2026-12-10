@@ -120,7 +120,7 @@ class VerifyTests(unittest.TestCase):
         self.target_probe.assert_called_once()
         *probe_connection, probe = self.target_probe.call_args.args[0]
         self.assertEqual(probe_connection, connection)
-        self.assertEqual(shlex.split(probe)[-5:-1], ["-p", "2234", "--", "operator@target.internal"])
+        self.assertEqual(shlex.split(probe)[-8:-4], ["-p", "2234", "--", "operator@target.internal"])
         self.assertEqual(builder_ssh.call_count, 2)
         self.assertEqual(builder_ssh.call_args_list[0], builder_ssh.call_args_list[1])
 
@@ -148,6 +148,21 @@ class VerifyTests(unittest.TestCase):
         self.probe(unit_state="inactive")
         self.assert_verification_exit(1)
         self.assertIn("required unit is not active: komari-agent.service", self.stderr.getvalue())
+
+    def test_dual_stack_fails_when_ipv6_egress_fails(self):
+        self.args.dual_stack = True
+        self.probe()
+        self.target_probe.return_value.stdout += "\nipv4=ok\nipv6=fail\n"
+        self.assert_verification_exit(1)
+        self.assertIn("IPv6 outbound HTTPS probe failed", self.stderr.getvalue())
+
+    def test_verify_uses_temporary_ip_with_strict_generation(self):
+        self.args.ssh_target = "[2001:db8::a]:2200"
+        self.args.strict_generation = True
+        self.probe()
+        deploy.cmd_verify(self.args, self.config)
+        self.assertIn("2001:db8::a", " ".join(self.target_probe.call_args.args[0]))
+        self.assertIn("fleet verify: OK", self.stdout.getvalue())
 
 
 if __name__ == "__main__":

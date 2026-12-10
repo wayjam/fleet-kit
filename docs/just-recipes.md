@@ -92,6 +92,28 @@ stage runner asks for a manual resume.
 just deploy example-arm --builder arm-builder
 ```
 
+Pass a one-off `--ssh-target` when the current management endpoint differs
+from `deployment.targetHost`, for example after a provider address change or
+while validating a new IPv6 path. The override is used by preflight, the
+Colmena apply, and the matching `just verify` run; it does not rewrite the
+inventory. Use the same value for deploy and verify.
+
+```shell
+just deploy example-arm --builder arm-builder \
+  --ssh-target 'root@[2001:db8::20]:2234'
+```
+
+Builder-based applies run as jobs. `--apply-timeout` bounds the controller's
+wait (default `1800` seconds, `0` for unlimited). After a timeout, query the
+job by the ID printed by Fleet and reattach with the original deployment
+arguments plus `--resume`.
+
+```shell
+just jobs list --builder arm-builder
+nix run .#fleet -- jobs status JOB_ID --builder arm-builder
+just jobs log JOB_ID --builder arm-builder --lines 100
+```
+
 ### `just deploy-all`
 
 Deploy all Colmena hosts.
@@ -100,7 +122,7 @@ Deploy all Colmena hosts.
 just deploy-all
 ```
 
-### `just verify <host> [--builder <name>] [--strict-generation] [--unit <unit> ...]`
+### `just verify <host> [--builder <name>] [--strict-generation] [--unit <unit> ...] [--ssh-target <target>] [--dual-stack]`
 
 Check the running generation and boot profile, D-Bus and systemd service
 health over SSH. With `--builder`, Fleet evaluates the selected node's Colmena
@@ -111,8 +133,17 @@ sync, lock or apply.
 
 ```shell
 just verify example-arm --builder arm-builder --strict-generation \
-  --unit komari-agent.service
+  --ssh-target 'root@[2001:db8::20]:2234' \
+  --unit komari-agent.service --dual-stack
 ```
+
+`--ssh-target` selects the management endpoint for the current invocation.
+`[IPv6]:port` inherits the node's SSH user and `root@[IPv6]:port` selects root
+explicitly. Verify through the endpoint used for deployment first.
+
+`--dual-stack` requires outbound HTTPS over both IPv4 and IPv6. Test inbound
+SSH by running `just verify` with an explicit endpoint for each expected
+family. An outbound check failure exits with status 1.
 
 By default, a healthy runtime with generation drift produces a warning.
 `--strict-generation` requires the running generation to match the selected
@@ -176,14 +207,37 @@ the conversion. Pass the current provider login and its port with
 ```shell
 just infect example-arm --ssh-target root@203.0.113.20:2222 \
   --builder arm-builder --dry-run
+just infect example-arm-v6 --ssh-target 'root@[2001:db8::20]:2222' \
+  --builder arm-builder --dry-run
 ```
+
+Expect the dry-run JSON to include `"preflight": true` and
+`"bootstrap_initrd": "scripted"`. If either field is missing, check the
+inventory's locked Fleet version before proceeding.
+
+`--ssh-target` accepts a bracketed IPv6 literal and selects the provider
+address and SSH port. Infect uses that address after reboot and probes
+`deployment.targetPort`, or the port specified by `--target-port`.
 
 To use the inventory address and user, omit `--ssh-target`. In that form,
 `--current-port` overrides the default provider SSH port of `22`. Resume from
-the stage that matches the observed state. To resume deployment once minimal
-NixOS has booted, use the same target and builder arguments with
-`--stage deploy-remote`. To review the uploaded migration config before
-activating it, use `--stop-after upload-config`. See [NixOS-Infect Host Flow](./infect-host-flow.md).
+the stage that matches the observed state.
+
+The mandatory reboot gate checks the staged bootstrap closure, scripted
+initrd, bootloader, UUID mounts, and lustrate keepers, including the node age
+key. After reboot, `wait-ssh` checks the migrated system before `deploy-remote`
+activates the full configuration. Use `--stop-after health-check` to allow
+separate acceptance against the deployment's Colmena snapshot before cleanup.
+
+```shell
+just verify example-arm --builder arm-builder --strict-generation \
+  --ssh-target 'root@[2001:db8::20]:2234' \
+  --unit komari-agent.service --dual-stack
+```
+
+To review the uploaded migration config before activating it, use
+`--stop-after upload-config`. To resume deployment once minimal NixOS has
+booted, use `--stage deploy-remote`. See [NixOS-Infect Host Flow](./infect-host-flow.md).
 
 ## Images
 
@@ -240,6 +294,24 @@ Dry-run a host build on the configured remote builder.
 just builder-dry-run aws-jp1
 just builder-dry-run aws-jp1 builder
 ```
+
+### `just jobs <list|status|log|cancel|cleanup> ...`
+
+Inspect long-running builder work published as a remote job. Pass
+`--builder <name>` for the builder that ran it.
+
+```shell
+just jobs list --builder arm-builder
+nix run .#fleet -- jobs status JOB_ID --builder arm-builder
+just jobs log JOB_ID --builder arm-builder --lines 100
+just jobs cancel JOB_ID --builder arm-builder
+just jobs cleanup --builder arm-builder --older-than 7
+```
+
+`status` reports state, exit code, start/finish times, artifact metadata, and
+the remote directory. `log` reads stdout or stderr. Query the job before
+retrying an interrupted build or apply, so the same operation is not run
+twice.
 
 ## Host Introspection
 
