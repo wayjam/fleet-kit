@@ -82,6 +82,12 @@ Declare the existing root and any separate `/boot` partition by UUID, and use
 the actual ESP mount for UEFI in the final host hardware configuration. Disko
 partitioning belongs to the fresh-install path.
 
+Leave `my.server.diskExpansion.enable` unset or `false` in the deployed
+configuration before converting. Fleet marks in-place conversions so the
+raw-image expansion unit skips startup. An enabled unit would still keep
+its tools in the system closure. Existing mounts belong in the host's
+`fileSystems`.
+
 Determine firmware and disk facts from the running system:
 
 - Boot mode: `/sys/firmware/efi` exists means UEFI. A mounted ESP alone does

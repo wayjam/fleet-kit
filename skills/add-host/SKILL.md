@@ -53,6 +53,10 @@ description: >-
    ```
 
 5. For an explicitly authorized install, review the dry-run and recovery path. Follow the appropriate [installation procedure](../../docs/setup-host.md). After deploying, verify from the same builder context.
+   Keep disk expansion disabled in the deployed configuration. For small raw
+   images, enable it in `disko.imageBuilder.extraConfig` and verify the
+   partition and filesystem before the first regular deploy. Keep any separate
+   data mount in the deployed configuration. See [Disk Expansion](../../docs/image-host-checklist.md#6-configure-disk-expansion).
 
    ```shell
    just verify example-arm --builder arm-builder --strict-generation

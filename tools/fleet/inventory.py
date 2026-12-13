@@ -356,7 +356,7 @@ in {{
   system.stateVersion = "25.11";
 
   my.secrets.sopsAgeKey.enable = true;
-  my.server.diskExpansion.enable = true;
+  disko.imageBuilder.extraConfig.my.server.diskExpansion.enable = true;
 
   assertions = [
     {{

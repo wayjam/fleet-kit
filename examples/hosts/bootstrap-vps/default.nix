@@ -40,12 +40,10 @@ in {
       ../../modules/nixos/server/disk-expansion.nix
     ];
 
-    my.server = {
-      firewall.enable = true;
-      diskExpansion = {
-        enable = true;
-        rootPartitionNumber = 3;
-      };
+    my.server.firewall.enable = true;
+    disko.imageBuilder.extraConfig.my.server.diskExpansion = {
+      enable = true;
+      rootPartitionNumber = 3;
     };
   };
 }

@@ -263,19 +263,21 @@ use `/etc/ssh/ssh_host_*_key` before those keys exist.
 ## 6. Configure Disk Expansion
 
 Raw images should usually stay small, such as `4G`, and expand after first boot.
-For normal VPS nodes, grow root partition 2:
+Enable expansion in Disko's image configuration so the tools are available
+on first boot and the regular deployed configuration stays small. For a root
+filesystem on partition 2, use:
 
 ```nix
-my.server.diskExpansion.enable = true;
+disko.imageBuilder.extraConfig.my.server.diskExpansion.enable = true;
 ```
 
 The default mode is:
 
 ```nix
-my.server.diskExpansion.mode = "grow-root";
+disko.imageBuilder.extraConfig.my.server.diskExpansion.mode = "grow-root";
 ```
 
-It runs once and expands:
+On first boot the service expands:
 
 ```text
 partition 2 -> rest of disk
@@ -285,7 +287,7 @@ ext4 root filesystem -> new partition size
 For a separate data partition instead:
 
 ```nix
-my.server.diskExpansion = {
+disko.imageBuilder.extraConfig.my.server.diskExpansion = {
   enable = true;
   mode = "data-partition";
 
@@ -297,7 +299,25 @@ my.server.diskExpansion = {
 };
 ```
 
+Keep the mount in the regular host configuration so subsequent deployments
+continue mounting the partition:
+
+```nix
+fileSystems."/data" = {
+  device = "/dev/disk/by-label/DATA";
+  fsType = "ext4";
+  options = ["nofail" "x-systemd.device-timeout=10s"];
+};
+```
+
 Use `grow-root` unless the host explicitly needs system/data separation.
+
+Before the first regular deployment, verify the actual partition and
+filesystem sizes with `lsblk` and `df -h /`. For a separate data partition,
+also verify its mount with `findmnt --mountpoint /data`. If an existing host
+enabled expansion in its deployed configuration, remove that setting after
+verifying the layout. Older generations can keep the tools until they expire
+and Nix garbage collection runs.
 
 ## 7. Select Cache Profile
 
@@ -432,8 +452,8 @@ Before building:
 - The host's node age key exists at `paths.node_age_keys.<host>`, or at
   `local/node-age.txt` for an unmapped host.
 - Host secrets decrypt with the host's node age key.
-- `my.server.diskExpansion.enable = true` when small images should use the
-  whole target disk after first boot.
+- `disko.imageBuilder.extraConfig.my.server.diskExpansion.enable = true`
+  when a small image should use the whole target disk after first boot.
 - The image derivation evaluates:
 
   ```shell
