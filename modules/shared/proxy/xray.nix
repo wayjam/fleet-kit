@@ -30,6 +30,12 @@
         description = "Port Xray listens on.";
       };
 
+      clientAddress = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Public address used in client profiles when a frontend or CDN proxies this inbound.";
+      };
+
       clientPort = lib.mkOption {
         type = lib.types.port;
         default = config.listenPort;

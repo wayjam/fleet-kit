@@ -203,7 +203,7 @@ def build_parser():
     p = sub.add_parser("profile")
     p.add_argument("host")
     p.add_argument("--kind", choices=("all", "xray", "sing-box", "hy2", "wireguard"), default="all")
-    p.add_argument("--format", choices=("text", "json"), default="text")
+    p.add_argument("--format", choices=("text", "json", "mihomo"), default="text")
     p.add_argument("--inbound", help="Xray inbound name")
     p.add_argument("--interface", help="WireGuard interface name")
     p.add_argument("--host", dest="host_address", help="Client-facing server address; defaults to colmena targetHost")
