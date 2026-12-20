@@ -79,6 +79,8 @@ def xhttp_profile_settings(host, inbound_name, inbound, secrets):
         "host": host_name,
         "mode": mode,
         "settings": settings,
+        "downloadAddress": xhttp.get("downloadAddress"),
+        "downloadPort": xhttp.get("downloadPort") or inbound.get("listenPort"),
     }
 
 
@@ -349,11 +351,45 @@ def xray_profile_entries(host, host_address, secrets, args):
     if args.inbound and not entries:
         die(f"missing Xray inbound {args.inbound!r} on host {args.host}")
 
-    # Auto-append a merged split xHTTP profile when paired xhttp-up + xhttp-down exist.
+    # Auto-append a merged split xHTTP profile for either:
+    # 1) single inbound with xhttp.downloadAddress set (shared session table, recommended), or
+    # 2) paired xhttp-up + xhttp-down inbounds.
     if args.inbound is None:
-        by_name = {e["name"]: e for e in entries if e["kind"] == "xray" and e.get("transport") == "xhttp"}
-        if "xhttp-up" in by_name and "xhttp-down" in by_name:
-            entries.append(_xhttp_split_entry(host, by_name["xhttp-up"], by_name["xhttp-down"], args.name))
+        xhttp_entries = [e for e in entries if e["kind"] == "xray" and e.get("transport") == "xhttp"]
+        single_splits = [e for e in xhttp_entries if (e.get("xhttp") or {}).get("downloadAddress")]
+        if single_splits:
+            for up in single_splits:
+                up_xhttp = up.get("xhttp") or {}
+                up_sni = (up.get("tls") or {}).get("sni") or up["address"]
+                up_copy = {
+                    **up,
+                    "xhttp": {
+                        **up_xhttp,
+                        "host": up_xhttp.get("host") or up_sni,
+                    },
+                }
+                down_addr = up_xhttp["downloadAddress"]
+                down_port = up_xhttp.get("downloadPort") or up["port"]
+                down_copy = {
+                    **up,
+                    "address": down_addr,
+                    "port": down_port,
+                    "xhttp": {
+                        **up_xhttp,
+                        "host": "",
+                        "mode": "stream-one",
+                    },
+                }
+                if down_copy.get("tls"):
+                    down_copy["tls"] = {
+                        **down_copy["tls"],
+                        "sni": down_addr,
+                    }
+                entries.append(_xhttp_split_entry(host, up_copy, down_copy, args.name))
+        else:
+            by_name = {e["name"]: e for e in xhttp_entries}
+            if "xhttp-up" in by_name and "xhttp-down" in by_name:
+                entries.append(_xhttp_split_entry(host, by_name["xhttp-up"], by_name["xhttp-down"], args.name))
 
     return entries
 

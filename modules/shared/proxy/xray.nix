@@ -112,6 +112,18 @@
           description = "xHTTP mode.";
         };
 
+        downloadAddress = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Optional direct downlink address used in client profiles for split xHTTP on a single inbound.";
+        };
+
+        downloadPort = lib.mkOption {
+          type = lib.types.nullOr lib.types.port;
+          default = null;
+          description = "Optional direct downlink port used in client profiles (defaults to listenPort).";
+        };
+
         settings = lib.mkOption {
           type = with lib.types; attrsOf anything;
           default = {};
