@@ -113,6 +113,34 @@
         };
       };
 
+      tls = {
+        enable = lib.mkEnableOption "TLS transport security";
+
+        certFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime file containing the TLS certificate chain (PEM).";
+        };
+
+        keyFile = lib.mkOption {
+          type = lib.types.nullOr lib.types.str;
+          default = null;
+          description = "Runtime file containing the TLS private key (PEM).";
+        };
+
+        serverName = lib.mkOption {
+          type = lib.types.str;
+          default = "";
+          description = "Optional TLS serverName hint.";
+        };
+
+        alpn = lib.mkOption {
+          type = with lib.types; listOf str;
+          default = ["h2" "http/1.1"];
+          description = "TLS ALPN protocols.";
+        };
+      };
+
       reality = {
         enable = lib.mkEnableOption "Reality transport security";
 
@@ -196,6 +224,17 @@
         then ""
         else inbound.xhttp.pathFile;
     };
+    tls = {
+      inherit (inbound.tls) enable serverName alpn;
+      certFile =
+        if inbound.tls.certFile == null
+        then ""
+        else inbound.tls.certFile;
+      keyFile =
+        if inbound.tls.keyFile == null
+        then ""
+        else inbound.tls.keyFile;
+    };
     reality = {
       inherit (inbound.reality) enable dest serverNames shortIds;
       privateKeyFile =
@@ -263,6 +302,24 @@
               "privateKey": private_key,
               "shortIds": source["reality"]["shortIds"],
             },
+          }
+        elif source["tls"]["enable"]:
+          tls_settings = {
+            "certificates": [
+              {
+                "certificateFile": source["tls"]["certFile"],
+                "keyFile": source["tls"]["keyFile"],
+              }
+            ],
+          }
+          if source["tls"]["serverName"]:
+            tls_settings["serverName"] = source["tls"]["serverName"]
+          if source["tls"]["alpn"]:
+            tls_settings["alpn"] = source["tls"]["alpn"]
+          stream_settings = {
+            "network": source["transport"],
+            "security": "tls",
+            "tlsSettings": tls_settings,
           }
 
         if source["transport"] == "ws":
@@ -385,6 +442,18 @@ in {
             {
               assertion = inbound.type != "vless" || (! inbound.reality.enable) || inbound.reality.privateKeyFile != null;
               message = "my.proxy.xray.inbounds.${name}.reality.privateKeyFile is required when Reality is enabled.";
+            }
+            {
+              assertion = inbound.type != "vless" || ! (inbound.tls.enable && inbound.reality.enable);
+              message = "my.proxy.xray.inbounds.${name}.tls and reality cannot both be enabled.";
+            }
+            {
+              assertion =
+                inbound.type
+                != "vless"
+                || (! inbound.tls.enable)
+                || (inbound.tls.certFile != null && inbound.tls.keyFile != null);
+              message = "my.proxy.xray.inbounds.${name}.tls.certFile and tls.keyFile are required when TLS is enabled.";
             }
             {
               assertion =
