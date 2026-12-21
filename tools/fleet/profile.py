@@ -97,10 +97,26 @@ def _tls_info(inbound, client_address):
     if not tls.get("enable"):
         return None
     alpn = tls.get("alpn") or ["h2", "http/1.1"]
-    return {
+    info = {
         "sni": tls.get("serverName") or client_address or "",
         "alpn": alpn,
     }
+    ech = tls.get("ech") or {}
+    if ech.get("enable"):
+        ech_info = {"enable": True}
+        if ech.get("config"):
+            ech_info["config"] = ech["config"]
+        elif ech.get("queryServerName"):
+            ech_info["queryServerName"] = ech["queryServerName"]
+        info["ech"] = ech_info
+    return info
+
+
+def _encryption_value(host, inbound_name, inbound, secrets):
+    enc_file = inbound.get("encryptionFile")
+    if enc_file:
+        return secret_value(secrets, enc_file, f"{host}.{inbound_name}.encryption")
+    return inbound.get("encryption") or "none"
 
 
 def _vless_uri_from_parts(address, port, uuid, label, query):
@@ -114,7 +130,7 @@ def vless_uri(host, host_address, inbound_name, inbound, secrets, fingerprint, p
     address = _client_address(inbound, host_address)
     query = {
         "type": inbound.get("transport", "tcp"),
-        "encryption": "none",
+        "encryption": _encryption_value(host, inbound_name, inbound, secrets),
     }
 
     flow = inbound.get("flow")
@@ -156,6 +172,12 @@ def vless_uri(host, host_address, inbound_name, inbound, secrets, fingerprint, p
             query["sni"] = tls_info["sni"]
         if tls_info["alpn"]:
             query["alpn"] = ",".join(tls_info["alpn"])
+        ech = tls_info.get("ech") or {}
+        if ech.get("enable"):
+            if ech.get("config"):
+                query["ech"] = ech["config"]
+            elif ech.get("queryServerName"):
+                query["ech"] = ech["queryServerName"]
     else:
         query["security"] = "none"
 
@@ -208,7 +230,7 @@ def _xhttp_split_entry(host, up_entry, down_entry, profile_name=None):
 
     query = {
         "type": "xhttp",
-        "encryption": "none",
+        "encryption": up_entry.get("encryption") or "none",
         "mode": up_mode,
         "extra": json.dumps(extra, separators=(",", ":")),
     }
@@ -243,6 +265,12 @@ def _xhttp_split_entry(host, up_entry, down_entry, profile_name=None):
         if t.get("alpn"):
             # Prefer h2 for Cloudflare xHTTP uplink
             query["alpn"] = "h2" if "h2" in t["alpn"] else ",".join(t["alpn"])
+        ech = t.get("ech") or {}
+        if ech.get("enable"):
+            if ech.get("config"):
+                query["ech"] = ech["config"]
+            elif ech.get("queryServerName"):
+                query["ech"] = ech["queryServerName"]
     else:
         query["security"] = "none"
 
@@ -254,6 +282,7 @@ def _xhttp_split_entry(host, up_entry, down_entry, profile_name=None):
         "address": up_entry["address"],
         "port": up_entry["port"],
         "uuid": up_entry["uuid"],
+        "encryption": up_entry.get("encryption") or "none",
         "upName": up_entry["name"],
         "downName": down_entry["name"],
         "uplink": {
@@ -316,6 +345,7 @@ def xray_profile_entries(host, host_address, secrets, args):
             entry = {
                 **base,
                 "uuid": uuid,
+                "encryption": _encryption_value(host, name, inbound, secrets),
                 "flow": inbound.get("flow") or "",
                 "transport": inbound.get("transport", "tcp"),
                 "security": security,
@@ -381,10 +411,10 @@ def xray_profile_entries(host, host_address, secrets, args):
                     },
                 }
                 if down_copy.get("tls"):
-                    down_copy["tls"] = {
-                        **down_copy["tls"],
-                        "sni": down_addr,
-                    }
+                    down_tls = dict(down_copy["tls"])
+                    down_tls["sni"] = down_addr
+                    down_tls.pop("ech", None)
+                    down_copy["tls"] = down_tls
                 entries.append(_xhttp_split_entry(host, up_copy, down_copy, args.name))
         else:
             by_name = {e["name"]: e for e in xhttp_entries}
@@ -724,6 +754,14 @@ def _mihomo_tls_fields(info, fallback_sni=""):
         if alpn:
             out["alpn"] = ["h2"] if "h2" in alpn else alpn
         out["client-fingerprint"] = info.get("fingerprint") or "chrome"
+        ech = t.get("ech") or {}
+        if ech.get("enable"):
+            eo = {"enable": True}
+            if ech.get("config"):
+                eo["config"] = ech["config"]
+            elif ech.get("queryServerName"):
+                eo["query-server-name"] = ech["queryServerName"]
+            out["ech-opts"] = eo
     return out
 
 
@@ -779,6 +817,8 @@ def format_mihomo_yaml(host, entries):
                 "network": "xhttp",
             }
             node.update(_mihomo_tls_fields(up, up["address"]))
+            if entry.get("encryption") and entry["encryption"] != "none":
+                node["encryption"] = entry["encryption"]
             node["xhttp-opts"] = xhttp_opts
             proxies.append(node)
         elif kind == "xray" and entry["protocol"] == "vless":
@@ -793,6 +833,8 @@ def format_mihomo_yaml(host, entries):
             }
             if entry.get("flow"):
                 node["flow"] = entry["flow"]
+            if entry.get("encryption") and entry["encryption"] != "none":
+                node["encryption"] = entry["encryption"]
             node.update(_mihomo_tls_fields(entry, entry["address"]))
             if entry.get("xhttp"):
                 xo = {}

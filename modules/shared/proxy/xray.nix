@@ -55,6 +55,30 @@
         description = "Runtime file containing the VLESS UUID.";
       };
 
+      encryption = lib.mkOption {
+        type = lib.types.str;
+        default = "none";
+        description = "VLESS client-side encryption (e.g. \"none\" or VLESS encryption string). Disabled by default.";
+      };
+
+      decryption = lib.mkOption {
+        type = lib.types.str;
+        default = "none";
+        description = "VLESS server-side decryption (e.g. \"none\" or VLESS decryption string). Disabled by default.";
+      };
+
+      decryptionFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime file containing the VLESS server-side decryption value.";
+      };
+
+      encryptionFile = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        description = "Optional runtime file containing the VLESS client-side encryption value (for profiles).";
+      };
+
       flow = lib.mkOption {
         type = lib.types.str;
         default = "";
@@ -157,6 +181,22 @@
           default = ["h2" "http/1.1"];
           description = "TLS ALPN protocols.";
         };
+
+        ech = {
+          enable = lib.mkEnableOption "ECH (Encrypted Client Hello) hint for client profiles";
+
+          queryServerName = lib.mkOption {
+            type = lib.types.str;
+            default = "cloudflare-ech.com";
+            description = "DNS hostname queried for ECHConfig HTTPS records (used by client profiles).";
+          };
+
+          config = lib.mkOption {
+            type = lib.types.str;
+            default = "";
+            description = "Optional base64-encoded ECHConfig override for client profiles.";
+          };
+        };
       };
 
       reality = {
@@ -217,9 +257,19 @@
       listenPort
       flow
       transport
+      encryption
+      decryption
       method
       network
       ;
+    encryptionFile =
+      if inbound.encryptionFile == null
+      then ""
+      else inbound.encryptionFile;
+    decryptionFile =
+      if inbound.decryptionFile == null
+      then ""
+      else inbound.decryptionFile;
     uuidFile =
       if inbound.uuidFile == null
       then ""
@@ -243,7 +293,7 @@
         else inbound.xhttp.pathFile;
     };
     tls = {
-      inherit (inbound.tls) enable serverName alpn;
+      inherit (inbound.tls) enable serverName alpn ech;
       certFile =
         if inbound.tls.certFile == null
         then ""
@@ -368,6 +418,10 @@
 
           stream_settings["xhttpSettings"] = xhttp_settings
 
+        decryption = source.get("decryption") or "none"
+        if source.get("decryptionFile"):
+          decryption = Path(source["decryptionFile"]).read_text().strip() or "none"
+
         inbounds.append({
           "tag": source["tag"],
           "listen": source["listenAddress"],
@@ -380,7 +434,7 @@
                 "flow": source["flow"],
               }
             ],
-            "decryption": "none",
+            "decryption": decryption,
           },
           "streamSettings": stream_settings,
         })
