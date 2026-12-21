@@ -796,6 +796,8 @@ def format_mihomo_yaml(host, entries):
             if down.get("host"):
                 dl["host"] = down["host"]
             dl.update(_mihomo_tls_fields(down, down["address"]))
+            if up.get("tls", {}).get("ech", {}).get("enable") and "ech-opts" not in dl:
+                dl["ech-opts"] = {"enable": False}
 
             xhttp_opts = {
                 "mode": up["mode"],
