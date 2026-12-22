@@ -58,6 +58,11 @@ in {
     # Auto upgrade nix package and the daemon service.
     nix.enable = true;
     nix.optimise.automatic = true;
+    nix.gc = {
+      automatic = lib.mkDefault true;
+      dates = lib.mkDefault "weekly";
+      options = lib.mkDefault "--delete-older-than 7d";
+    };
     nix.package = pkgs.nix;
   };
 }
