@@ -52,8 +52,6 @@ in {
     };
 
     nixpkgs.config.allowUnfree = true;
-    # Needed to build the flake.
-    environment.systemPackages = [pkgs.git];
 
     # Auto upgrade nix package and the daemon service.
     nix.enable = true;

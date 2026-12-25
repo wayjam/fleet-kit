@@ -10,12 +10,17 @@ in {
   options.my.server.base = {
     enable = lib.mkEnableOption "shared base configuration for hosts";
 
+    enableRsync = lib.mkEnableOption "rsync for file synchronization";
+
+    enableZsh = lib.mkEnableOption "zsh shell";
+
+    enableNetTools = lib.mkEnableOption "network troubleshooting tools (mtr, bind.dnsutils, tcpdump)";
+
     packages = lib.mkOption {
       type = with lib.types; listOf package;
       default = with pkgs; [
         curl
         wget
-        rsync
         xz
         zstd
         gnugrep
@@ -24,30 +29,38 @@ in {
         gnutar
         python3
         vim
-        git
         htop
         jq
         lsof
-        tcpdump
-        mtr
-        bind
         sudo
-        zsh
       ];
       description = "Base packages installed on managed hosts.";
     };
   };
 
   config =
-    lib.mkIf cfg.enable {
-      environment.systemPackages = cfg.packages;
+    lib.mkIf cfg.enable (lib.mkMerge [
+      {
+        environment.systemPackages =
+          cfg.packages
+          ++ lib.optional cfg.enableRsync pkgs.rsync
+          ++ lib.optional cfg.enableZsh pkgs.zsh
+          ++ lib.optionals cfg.enableNetTools [
+            pkgs.tcpdump
+            pkgs.mtr
+            pkgs.bind.dnsutils
+          ];
 
-      nix.settings = {
-        experimental-features = lib.mkDefault ["nix-command" "flakes"];
-        builders-use-substitutes = lib.mkDefault true;
-      };
-    }
-    // lib.optionalAttrs (options ? nix.optimise) {
-      nix.optimise.automatic = lib.mkDefault true;
-    };
+        nix.settings = {
+          experimental-features = lib.mkDefault ["nix-command" "flakes"];
+          builders-use-substitutes = lib.mkDefault true;
+        };
+      }
+      (lib.mkIf cfg.enableZsh {
+        programs.zsh.enable = lib.mkDefault true;
+      })
+      (lib.optionalAttrs (options ? nix.optimise) {
+        nix.optimise.automatic = lib.mkDefault true;
+      })
+    ]);
 }

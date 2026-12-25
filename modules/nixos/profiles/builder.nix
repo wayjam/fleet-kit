@@ -24,6 +24,8 @@
     zstd
   ];
 
+  my.server.base.enableRsync = lib.mkDefault true;
+
   nix = {
     gc.automatic = lib.mkDefault true;
     optimise.automatic = lib.mkDefault true;
